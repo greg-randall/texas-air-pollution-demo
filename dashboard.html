@@ -173,7 +173,7 @@ async function searchPollutant(){const q=$('pollutant-search').value.trim().toLo
 $('pollutant-search').addEventListener('change',searchPollutant);$('pollutant-search').addEventListener('input',()=>{if(pollutantIndex.some(e=>e.label.toLowerCase()===$('pollutant-search').value.trim().toLowerCase()))searchPollutant();});
 $('pollutant').addEventListener('change',()=>{$('pollutant-search').value='';});
 let pollutantsLoading=false;
-async function loadPollutantIndex(){if(pollutantsLoading)return;pollutantsLoading=true;try{const file=await fetch('pollutants-'+boot.v+'.json');if(!file.ok)throw new Error('pollutants file returned '+file.status);pollutantIndex=(await file.json()).map(([label,incidents])=>({label,incidents}));}catch(e){console.error(e);pollutantsLoading=false;return;}$('pollutant-list').innerHTML=pollutantIndex.map(e=>'<option value="'+esc(e.label)+'">'+n(e.incidents)+'</option>').join('');}
-$('pollutant-search').addEventListener('focus',loadPollutantIndex);
+async function loadPollutantIndex(){if(pollutantsLoading)return;pollutantsLoading=true;try{const file=await fetch('pollutants-'+boot.v+'.json');if(!file.ok)throw new Error('pollutants file returned '+file.status);pollutantIndex=(await file.json()).map(([label,incidents])=>({label,incidents}));}catch(e){console.error(e);pollutantsLoading=false;return;}$('pollutant-list').innerHTML=pollutantIndex.map(e=>'<option value="'+esc(e.label)+'">'+n(e.incidents)+'</option>').join('');if($('pollutant-search').value.trim())searchPollutant();}
+$('pollutant-search').addEventListener('focus',loadPollutantIndex);$('pollutant-search').addEventListener('input',loadPollutantIndex);
 $('from').onchange=$('to').onchange=()=>query();init();
 </script></body></html>

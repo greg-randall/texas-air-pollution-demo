@@ -64,19 +64,22 @@ function selection_sql(array $get): array
         $geo[] = 'i.facility_rn = :facility';
         $params[':facility'] = $facility;
     }
-    // The page sends a county's title ("Van Zandt"); the database holds it as filed ("VAN ZANDT").
-    $county = strtoupper(param($get, 'county'));
+    // The page sends a county's title exactly as the dropdown shows it ("Van Zandt"); the database holds it as filed.
+    $county = param($get, 'county');
+    $countyTitle = '';
     if ($county !== '') {
         if (!preg_match('/^[A-Za-z ]+$/D', $county)) {
             fail(400, 'county must be letters and spaces');
         }
-        $known = $db->prepare('SELECT 1 FROM incidents WHERE county = :county LIMIT 1');
-        $known->bindValue(':county', $county, SQLITE3_TEXT);
-        if ($known->execute()->fetchArray() === false) {
-            fail(400, 'county is not a county in the data');
+        $known = $db->prepare('SELECT county, title FROM counties WHERE title = :title');
+        $known->bindValue(':title', $county, SQLITE3_TEXT);
+        $found = $known->execute()->fetchArray(SQLITE3_NUM);
+        if ($found === false) {
+            fail(400, 'county is not a county title in the data');
         }
+        [$stored, $countyTitle] = $found;
         $geo[] = 'i.county = :county';
-        $params[':county'] = $county;
+        $params[':county'] = $stored;
     }
     // The page trims and lowercases the search; search_text is lowercase. instr, unlike LIKE, has no wildcards.
     if (!mb_check_encoding(param($get, 'q'), 'UTF-8')) {
@@ -106,7 +109,7 @@ function selection_sql(array $get): array
     $selection = ['from' => 'incidents i', 'geo' => implode(' AND ', $geo), 'where' => $where, 'rows' => $where,
                   'rule' => $rule, 'has_amount' => '1', 'join' => '', 'weight' => "json_extract(i.record, '$.total_pounds')", 'micro' => 'i.total_micro',
                   'under' => 'i.total_under_hundredth',
-                  'record' => 'i.record', 'pollutant' => null, 'params' => $params];
+                  'record' => 'i.record', 'county_title' => $countyTitle, 'pollutant' => null, 'params' => $params];
     $label = param($get, 'pollutant');
     if ($label !== '') {
         $statement = $db->prepare('SELECT key, listed FROM pollutant_index WHERE label = :label');
@@ -371,7 +374,7 @@ function csv_response(array $get): never
     if (param($get, 'end') !== '') {
         $meta[2] = param($get, 'end');
     }
-    $meta[] = json_encode(['county' => param($get, 'county'), 'facility_rn' => param($get, 'facility'),
+    $meta[] = json_encode(['county' => $s['county_title'], 'facility_rn' => param($get, 'facility'),
         'left_out' => param($get, 'left_out') === '1', 'pollutant' => $label, 'order' => old_order($view, $sort, $order),
         'search' => param($get, 'q'), 'view' => $view], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR);
     $meta[] = json_decode($GLOBALS['meta']['source_revision'], true);

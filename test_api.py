@@ -166,7 +166,7 @@ class ListEndpointTests(unittest.TestCase):
         self.assertEqual(self.ids(body), ["101", "105"])
         self.assertEqual([r["weight"] for r in body["incidents"]], ["2", "0.5"])
         self.assertEqual((body["total"], body["base"], body["held"]), (2, 4, 1))
-        county = self.listing(pollutant="Benzene", county="ZAVALA")
+        county = self.listing(pollutant="Benzene", county="Zavala")
         self.assertEqual((county["total"], county["base"], county["held"]), (0, 1, 0))
         status, _, error = self.request(v=V, pollutant="benzene")
         self.assertEqual(status, 400, error)
@@ -208,12 +208,14 @@ class ListEndpointTests(unittest.TestCase):
 
     def test_county_is_sent_as_its_title_and_matched_in_capitals(self):
         self.assertEqual(self.listing(county="Zavala")["total"], 1)
-        self.assertEqual(self.listing(county="zavala")["total"], 1)
-        self.assertEqual(self.listing(county="ZAVALA")["total"], 1)
+        self.assertEqual(self.listing(county="Zavala")["base"], 1)
+        for refused in ("zavala", "zAvAlA", "ZAVALA", "Záv", "Zavala1", "Zav ala"):
+            self.assertEqual(self.request(v=V, county=refused)[0], 400, refused)
+            self.assertEqual(self.request(v=V, county=refused, view="facilities")[0], 400, refused)
+            self.assertEqual(self.request(v=V, county=refused, format="csv")[0], 400, refused)
         self.assertEqual(self.listing(county="Bexar", pollutant="Benzene")["base"], 3)
         self.assertEqual(self.facilities(county="Zavala")["total"], 1)
         self.assertEqual(self.request(v=V, county="Nowhere")[0], 400)
-        self.assertEqual(self.request(v=V, county="Zav ala")[0], 400)
 
     def test_cache_and_server_timing_headers(self):
         status, headers, _ = self.request(v=V, q="acme")
@@ -259,7 +261,7 @@ class ListEndpointTests(unittest.TestCase):
         body = self.facilities(pollutant="Toluene", q="works")
         self.assertEqual([(f["name"], f["pounds"]) for f in body["facilities"]], [("Beta 100% Works_Co", "1.25")])
         self.assertEqual(self.facilities(left_out="1")["facilities"][0]["incidents"], 1)
-        self.assertEqual(self.facilities(county="ZAVALA", pollutant="Benzene"),
+        self.assertEqual(self.facilities(county="Zavala", pollutant="Benzene"),
                          {"facilities": [], "total": 0, "held": 0})
         window = self.facilities(start="2023-01-01", end="2023-12-31")
         self.assertEqual(window["facilities"][0]["pounds"], "1.5")  # an all-pollutant sum shows only the decimals it needs
@@ -315,11 +317,11 @@ class ListEndpointTests(unittest.TestCase):
                                           '{"county":"","facility_rn":"","left_out":false,"pollutant":"","order":"mass",'
                                           '"search":"","view":"incidents"}', "r", VERSION])
         self.assertTrue(all(len(r) == len(rows[0]) for r in rows))
-        _, _, _, small = self.download(limit="1", offset="2", sort="date", order="asc", pollutant="Benzene", county="BEXAR",
+        _, _, _, small = self.download(limit="1", offset="2", sort="date", order="asc", pollutant="Benzene", county="Bexar",
                                        start="2024-01-01", end="2024-01-31", q=" Acme ")
         self.assertEqual([r[6] for r in small[1:]], ["101", "105"])  # paging parameters are ignored; amounts only
         self.assertEqual(small[1][15:19], ["Benzene", "2024-01-01", "2024-01-31",
-                                           '{"county":"BEXAR","facility_rn":"","left_out":false,"pollutant":"Benzene",'
+                                           '{"county":"Bexar","facility_rn":"","left_out":false,"pollutant":"Benzene",'
                                            '"order":"date_asc","search":" Acme ","view":"incidents"}'])
         self.assertEqual([r[0] for r in small[1:]], ["2", "0.5"])
         self.assertEqual(small[1][23], "8")  # the pollutant's source row
@@ -417,7 +419,7 @@ class ListEndpointTests(unittest.TestCase):
                     urllib.request.urlopen(url + extra, timeout=10)
                 self.assertEqual(caught.exception.code, 400, (bad, extra))
                 caught.exception.close()
-        self.assertEqual(self.listing(county="BEXAR")["total"], 3)
+        self.assertEqual(self.listing(county="Bexar")["total"], 3)
         self.assertEqual(self.listing(facility="RN999999999"), {"incidents": [], "total": 0, "base": 0, "held": 0,
                                                                 "facility": None, "suggestions": []})
         self.assertEqual(self.facilities(facility="RN999999999"), {"facilities": [], "total": 0, "held": 0})
