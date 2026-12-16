@@ -1,4 +1,6 @@
 """api.php list endpoint against a small fixture database, served by php -S on a free local port."""
+import csv
+import io
 import json
 from pathlib import Path
 import shutil
@@ -18,7 +20,7 @@ VERSION = "ab12cd34" + "0" * 56
 V = "ab12cd34"
 
 
-def record(n, rn, name, county, iso, eligible, total, benzene=None):
+def record(n, rn, name, county, iso, eligible, total, benzene=None, **extra):
     """benzene: None for no Benzene entries, "review" for a withheld amount, else the pound text."""
     pollutants = {}
     if benzene == "review":
@@ -31,7 +33,7 @@ def record(n, rn, name, county, iso, eligible, total, benzene=None):
             "facility_title": name, "county_title": county.title(), "area_title": "Area " + county[0],
             "location_title": "Somewhere", "regulated_entity_name": name.upper(), "owner_name": "Owner Co",
             "total_pounds": total, "default_eligible": eligible, "chemicals_detail": "x", "source_entries": [],
-            "pollutants": pollutants}
+            "pollutants": pollutants, **extra}
 
 
 ACME, BETA = "RN100000001", "RN200000002"
@@ -41,6 +43,10 @@ INCIDENTS = [
     record(103, BETA, "Beta 100% Works_Co", "ZAVALA", "2024-01-10T12:00:00", True, None),
     record(104, BETA, "Beta 100% Works_Co", "ZAVALA", "2024-01-12T12:00:00", False, "50"),
     record(105, ACME, "Acme Plant", "BEXAR", "2024-01-20T06:00:00", True, "0.25", "0.5"),
+    # Outside the window the other tests use; its text cells begin like spreadsheet formulas.
+    record(106, "RN300000003", "=SUM(A1)", "KARNES", "2023-06-05T10:00:00", True, "1.50", None, owner_name="-cmd",
+           cause="+cause", region="-12", event_type="@x", event_start="\tTab", event_end='say "hi"',
+           source_rows={"incidents": 7, "master": [3, 4]}, filing_warnings=["a", "b"]),
 ]
 
 
@@ -51,7 +57,8 @@ def payload():
             "measures": [("toluene", 101, "3.5", "reviewed", 1, "[]", "[4]"),
                          ("toluene", 103, "1.25", "reviewed", 2, "[]", "[5,6]")],
             "pollutant_index": [{"key": "Benzene", "label": "Benzene", "incidents": 3, "listed": True},
-                                {"key": "toluene", "label": "Toluene", "incidents": 2, "listed": False}]}
+                                {"key": "toluene", "label": "Toluene", "incidents": 2, "listed": False},
+                                {"key": "carbon monoxide", "label": "Carbon monoxide", "incidents": 0, "listed": False}]}
 
 
 def free_port():
@@ -206,6 +213,128 @@ class ListEndpointTests(unittest.TestCase):
                                             "county_title": "Zavala", "area_title": "Area Z"})
         self.assertEqual(self.ids(body), ["104"])
         self.assertIsNone(self.listing(facility="RN999")["facility"])
+
+    def facilities(self, **params):
+        status, _, body = self.request(v=V, view="facilities", **params)
+        self.assertEqual(status, 200, body)
+        return body
+
+    @staticmethod
+    def names(body):
+        return [f["name"] for f in body["facilities"]]
+
+    def test_facilities_group_exact_sums_and_unknowns(self):
+        body = self.facilities()
+        self.assertEqual(body, {"facilities": [
+            {"rn": ACME, "name": "Acme Plant", "counties": ["Bexar"], "incidents": 3, "pounds": "110.75", "unknown": 0},
+            {"rn": BETA, "name": "Beta 100% Works_Co", "counties": ["Zavala"], "incidents": 1, "pounds": None,
+             "unknown": 1}], "total": 2, "held": 0})  # 104 is left out; 103's unknown amount is not summed
+        body = self.facilities(pollutant="Benzene")
+        self.assertEqual(body["facilities"], [{"rn": ACME, "name": "Acme Plant", "counties": ["Bexar"], "incidents": 2,
+                                               "pounds": "2.5", "unknown": 0}])  # "2" + "0.5"; 102 is withheld
+        self.assertEqual((body["total"], body["held"]), (1, 1))
+        body = self.facilities(pollutant="Toluene", q="works")
+        self.assertEqual([(f["name"], f["pounds"]) for f in body["facilities"]], [("Beta 100% Works_Co", "1.25")])
+        self.assertEqual(self.facilities(left_out="1")["facilities"][0]["incidents"], 1)
+        self.assertEqual(self.facilities(county="ZAVALA", pollutant="Benzene"),
+                         {"facilities": [], "total": 0, "held": 0})
+        window = self.facilities(start="2023-01-01", end="2023-12-31")
+        self.assertEqual(window["facilities"][0]["pounds"], "1.5")  # an all-pollutant sum shows only the decimals it needs
+
+    def test_facilities_sort_by_count_and_pounds(self):
+        self.assertEqual(self.names(self.facilities(sort="count")), ["Acme Plant", "Beta 100% Works_Co"])
+        self.assertEqual(self.names(self.facilities(sort="count", order="asc")), ["Beta 100% Works_Co", "Acme Plant"])
+        # Unknown pounds sort last in either direction.
+        self.assertEqual(self.names(self.facilities(order="asc")), ["Acme Plant", "Beta 100% Works_Co"])
+        self.assertEqual(self.names(self.facilities(order="desc")), ["Acme Plant", "Beta 100% Works_Co"])
+        # Toluene: one incident each, so the count ties and the pounds decide.
+        self.assertEqual(self.names(self.facilities(pollutant="Toluene", sort="count")), ["Acme Plant", "Beta 100% Works_Co"])
+        self.assertEqual(self.names(self.facilities(pollutant="Toluene", sort="count", order="asc")),
+                         ["Beta 100% Works_Co", "Acme Plant"])
+        self.assertEqual(self.names(self.facilities(pollutant="Toluene", order="asc")), ["Beta 100% Works_Co", "Acme Plant"])
+        page = self.facilities(offset="1", limit="1")
+        self.assertEqual((self.names(page), page["total"]), (["Beta 100% Works_Co"], 2))
+        for bad in ({"sort": "date"}, {"order": "up"}, {"limit": "0"}, {"limit": "10001"}, {"offset": "x"}):
+            self.assertEqual(self.request(v=V, view="facilities", **bad)[0], 400, bad)
+        self.assertEqual(self.request(v="deadbeef", view="facilities")[0], 409)
+        self.assertEqual(self.request(view="facilities")[0], 400)
+        status, headers, _ = self.request(v=V, view="facilities")
+        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000")
+        self.assertRegex(headers["Server-Timing"], r"^db;dur=\d+(\.\d+)?$")
+
+    def download(self, **params):
+        """(status, headers, text, parsed rows) for a CSV request; the text keeps its byte-order mark."""
+        url = f"http://127.0.0.1:{self.port}/api.php?" + urllib.parse.urlencode({"v": V, "format": "csv", **params})
+        try:
+            with urllib.request.urlopen(url, timeout=10) as res:
+                status, headers, raw = res.status, res.headers, res.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.headers, e.read().decode(), []
+        text = raw.decode("utf-8")
+        return status, headers, text, list(csv.reader(io.StringIO(text.lstrip("\ufeff"), newline="")))
+
+    def test_csv_has_bom_header_and_all_rows(self):
+        status, headers, text, rows = self.download()
+        self.assertEqual(status, 200)
+        self.assertTrue(text.startswith("\ufeff\"selected_estimated_lb\",\"facility_rn\""))
+        self.assertEqual(headers["Content-Type"], "text/csv; charset=utf-8")
+        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000")
+        self.assertEqual(rows[0], ["selected_estimated_lb", "facility_rn", "regulated_entity_name", "owner_name", "region",
+                                   "county", "incident_id", "event_start", "event_end", "event_type", "report_type",
+                                   "incident_status", "cause", "total_pounds", "tceq_url", "selected_pollutant", "window_start",
+                                   "window_end", "active_filters", "source_revision", "data_version",
+                                   "incident_file_source_record", "master_source_records", "pollutant_source_records",
+                                   "filing_warnings"])
+        self.assertEqual([r[6] for r in rows[1:]], ["102", "101", "105", "103"])  # the list's order, nothing paged away
+        self.assertEqual([r[0] for r in rows[1:]], ["100", "10.5", "0.25", ""])
+        self.assertEqual(rows[1][15:21], ["All pollutants", "2024-01-01", "2024-12-31",
+                                          '{"county":"","facility_rn":"","left_out":false,"pollutant":"","order":"mass",'
+                                          '"search":"","view":"incidents"}', "r", VERSION])
+        self.assertTrue(all(len(r) == len(rows[0]) for r in rows))
+        _, _, _, small = self.download(limit="1", offset="2", sort="date", order="asc", pollutant="Benzene", county="BEXAR",
+                                       start="2024-01-01", end="2024-01-31", q=" Acme ")
+        self.assertEqual([r[6] for r in small[1:]], ["101", "105"])  # paging parameters are ignored; amounts only
+        self.assertEqual(small[1][15:19], ["Benzene", "2024-01-01", "2024-01-31",
+                                           '{"county":"BEXAR","facility_rn":"","left_out":false,"pollutant":"Benzene",'
+                                           '"order":"date_asc","search":" Acme ","view":"incidents"}'])
+        self.assertEqual([r[0] for r in small[1:]], ["2", "0.5"])
+        self.assertEqual(small[1][23], "8")  # the pollutant's source row
+        status, _, text, rows = self.download(view="facilities", sort="count")
+        self.assertEqual([r[:9] for r in rows], [
+            ["facility_rn", "facility_name", "counties", "distinct_incident_count", "selected_estimated_lb",
+             "all_pollutant_pounds", "contributing_incident_ids", "unknown_amounts_omitted", "review_amounts_omitted"],
+            [ACME, "Acme Plant", "BEXAR", "3", "110.75", "110.75", "101;102;105", "0", "0"],
+            [BETA, "Beta 100% Works_Co", "ZAVALA", "1", "", "", "103", "1", "0"]])
+        self.assertIn('"order":"count"', rows[1][12])
+        _, _, _, held = self.download(view="facilities", pollutant="Benzene")
+        self.assertEqual(held[1][:9], [ACME, "Acme Plant", "BEXAR", "2", "2.5", "10.75", "101;105", "0", "1"])
+        self.assertEqual(self.download(view="facilities", sort="date")[0], 400)
+        self.assertEqual(self.download(sort="count")[0], 400)
+
+    def test_csv_prefixes_formula_cells(self):
+        _, _, text, rows = self.download(start="2023-01-01", end="2023-12-31")
+        row = dict(zip(rows[0], rows[1]))
+        self.assertEqual((row["regulated_entity_name"], row["owner_name"], row["cause"], row["event_type"]),
+                         ("'=SUM(A1)", "'-cmd", "'+cause", "'@x"))
+        self.assertEqual((row["event_start"], row["event_end"], row["region"]), ("'\tTab", 'say "hi"', "-12"))
+        self.assertIn('"say ""hi"""', text)
+        self.assertEqual((row["incident_file_source_record"], row["master_source_records"], row["filing_warnings"]),
+                         ("7", "3;4", "a; b"))
+        self.assertEqual(row["selected_estimated_lb"], "1.50")
+
+    def test_csv_filename_names_facility_view_and_pollutant(self):
+        def name(**params):
+            status, headers, _, _ = self.download(**params)
+            self.assertEqual(status, 200)
+            return headers["Content-Disposition"]
+        self.assertEqual(name(), 'attachment; filename="Texas-statewide-incidents-all-pollutants.csv"')
+        self.assertEqual(name(facility=ACME, pollutant="Benzene"),
+                         f'attachment; filename="Texas-{ACME}-incidents-Benzene.csv"')
+        self.assertEqual(name(view="facilities", pollutant="Carbon monoxide"),
+                         'attachment; filename="Texas-statewide-facilities-Carbon-monoxide.csv"')
+        self.assertEqual(self.download(v="deadbeef")[0], 409)
+        self.assertEqual(self.download(v="")[0], 400)
 
 
 if __name__ == "__main__":
