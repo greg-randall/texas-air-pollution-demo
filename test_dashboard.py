@@ -1,13 +1,15 @@
 """Regression checks; no network, browser or model calls."""
-import copy
+from collections import Counter
 from decimal import Decimal
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import build_dashboard as builder
+import fetch_sources
 
 
 class ParsingTests(unittest.TestCase):
@@ -30,21 +32,170 @@ class ParsingTests(unittest.TestCase):
             self.assertEqual((root / "source-manifest.json").read_text(), "last manifest")
 
 
+class ExportColumnTests(unittest.TestCase):
+    @staticmethod
+    def row(name, quantity, units="POUNDS", epn="1", ep_name="Stack"):
+        return {"contaminant": name, "est_quantity": quantity, "units": units, "epn": epn, "ep_name": ep_name}
+
+    def test_particulates_count_once_per_emission_point_and_chemical_list_is_largest_first(self):
+        rows = [self.row("PM10", "5"), self.row("Particulate Matter", "8"), self.row("PM2.5", "2"),
+                self.row("PM10", "4", epn="2"), self.row("Benzene", "1.5"), self.row("Water", "10"),
+                self.row("Opacity", "90", units="% OPACITY"), self.row("Toluene", "", units="POUNDS")]
+        total, detail = builder.pound_summary(rows)
+        self.assertEqual(total, "13.5")  # 8 + 4 particulates and 1.5 benzene; water is not counted
+        # Every row is listed, whatever its units, largest quantity first.
+        self.assertTrue(detail.startswith("Opacity: 90 % OPACITY; Water: 10 POUNDS; Particulate Matter: 8 POUNDS; "))
+        self.assertIn("Toluene: (qty unknown) POUNDS", detail)
+
+    def test_no_pound_rows_gives_zero(self):
+        self.assertEqual(builder.pound_summary([])[0], "0.0")
+
+
+class PollutantTests(unittest.TestCase):
+    def test_spellings_match_case_insensitively_and_lookalikes_do_not(self):
+        for spelling in ("Hydrogen Sulfide", "h2s", "ANHYDROUS AMMONIA", "SULFER DIOXIDE", "co (startup/shutdown)"):
+            self.assertIn(spelling.casefold(), builder.ALIASES)
+        for lookalike in ("Ethylbenzene", "SOx", "TRS", "Chlorobenzene", "Ammonium nitrate"):
+            self.assertNotIn(lookalike.casefold(), builder.ALIASES)
+
+    def test_unlisted_pollutants_are_matched_by_casefolded_spelling(self):
+        self.assertEqual(builder.pollutant_key("  Toluene "), "toluene")
+        self.assertEqual(builder.pollutant_key("TOLUENE"), builder.pollutant_key("toluene"))
+        self.assertEqual(builder.pollutant_key("H2S"), "Hydrogen sulfide")
+        # With no alias list loaded, spellings are not merged.
+        self.assertNotEqual(builder.pollutant_key("Nitrogen Oxides (NOx)"), builder.pollutant_key("NOX"))
+
+    def test_local_file_hashes_match_what_git_and_sha256_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "f.txt"
+            path.write_bytes(b"hello\n")
+            blob, plain, size = fetch_sources.local_hashes(path)
+            self.assertEqual(blob, "ce013625030ba8dba906f756967f9e9ca394464a")
+            self.assertEqual(plain, "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03")
+            self.assertEqual(size, 6)
+
+    def test_alias_list_merges_other_spellings_but_never_the_listed_pollutants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "aliases.yaml"
+            path.write_text("Nitrogen Oxides (NOx):\n- NOX\n- Nirogen Oxides\nHydrogen Sulfide:\n- H2S\n- Dihydrogen Sulfide\n")
+            try:
+                not_counted = builder.load_merges(path)
+                self.assertEqual(builder.pollutant_key("NOX"), "nitrogen oxides (nox)")
+                self.assertEqual(builder.pollutant_key("nirogen oxides"), builder.pollutant_key("Nitrogen Oxides (NOx)"))
+                self.assertEqual(builder.MERGE_LABELS["nitrogen oxides (nox)"], "Nitrogen Oxides (NOx)")
+                self.assertEqual(builder.pollutant_key("H2S"), "Hydrogen sulfide")
+                self.assertEqual(builder.pollutant_key("Dihydrogen Sulfide"), "dihydrogen sulfide")
+                self.assertEqual(not_counted, [("Hydrogen sulfide", "Dihydrogen Sulfide")])
+                path.write_text("A:\n- x\nB:\n- X\n")
+                with self.assertRaisesRegex(ValueError, "listed under both"):
+                    builder.load_merges(path)
+            finally:
+                builder.MERGES.clear()
+                builder.MERGE_LABELS.clear()
+
+    def test_chemical_list_can_be_read_for_any_pollutant(self):
+        text = "Toluene: 5 POUNDS; TOLUENE: 2 POUNDS; Benzene: 1 POUNDS; Toluene: 9 LBS/HR"
+        self.assertEqual(set(builder.detail_entries(text)), {"Benzene"})
+        every = builder.detail_entries(text, builder.pollutant_key)
+        self.assertEqual({k: [e["quantity"] for e in v] for k, v in every.items()},
+                         {"toluene": ["5", "2"], "Benzene": ["1"]})
+
+    def test_a_spelling_cannot_belong_to_two_pollutants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "pollutants.json"
+            path.write_text(json.dumps([{"name": "A", "spellings": ["x"]}, {"name": "B", "spellings": ["X"]}]))
+            with self.assertRaisesRegex(ValueError, "two pollutants"):
+                builder.load_pollutants(path)
+
+    def test_report_counts_each_spelling_and_lists_what_is_unranked(self):
+        def row(name, quantity, units="POUNDS"):
+            return (2, {"contaminant": name, "est_quantity": quantity, "units": units})
+        report = builder.pollutant_report({"1": [row("H2S", "2"), row("Hydrogen Sulfide", "3"), row("Opacity", "9", "% OPACITY"),
+                                                 row("Propane", "5")],
+                                           "2": [row("H2S", "1.5"), row("PROPANE", "1")]})
+        self.assertEqual(report["ranked"]["Hydrogen sulfide"],
+                         [{"spelling": "H2S", "incidents": 2, "pounds": "3.5"},
+                          {"spelling": "Hydrogen Sulfide", "incidents": 1, "pounds": "3"}])
+        self.assertEqual(report["unranked"], [{"name": "Propane", "incidents": 2, "pounds": "6"}])
+
+
+class DatabaseTests(unittest.TestCase):
+    def test_list_records_leave_out_entry_detail_but_full_records_keep_it(self):
+        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x",
+                  "source_entries": [{"contaminant": "Benzene"}],
+                  "pollutants": {"Benzene": {"pounds": "1", "delivered_entries": [1], "repeated_points": [],
+                                             "source_rows": [3]}}}
+        payload = {"schema_version": 1, "consumer": "c", "window": builder.DEFAULT_WINDOW, "source_revision": "r",
+                   "inputs": {}, "incidents": [record], "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
+                   "measures": [("toluene", 7, "2.5", "reviewed", 1, "[]", "[4]")],
+                   "pollutant_index": [{"key": "toluene", "label": "Toluene", "incidents": 1, "listed": False}]}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "incidents.db"
+            builder.write_db(path, payload, "v1", {"result": "passed"})
+            db = sqlite3.connect(path)
+            lean, full = db.execute("SELECT lean, full FROM incidents WHERE incident_id = 7").fetchone()
+            window = json.loads(db.execute("SELECT value FROM meta WHERE key = 'window'").fetchone()[0])
+            measure = db.execute("SELECT pollutant, incident_id, pounds, status FROM measures").fetchall()
+            index = db.execute("SELECT key, label, incidents, listed FROM pollutant_index").fetchall()
+        self.assertNotIn("source_entries", json.loads(lean))
+        self.assertEqual(json.loads(lean)["pollutants"]["Benzene"], {"pounds": "1", "source_rows": [3]})
+        self.assertEqual(json.loads(full)["source_entries"], [{"contaminant": "Benzene"}])
+        self.assertEqual(window, builder.DEFAULT_WINDOW)
+        self.assertEqual(measure, [("toluene", 7, "2.5", "reviewed")])
+        self.assertEqual(index, [("toluene", "Toluene", 1, 0)])
+
+
+def known_snapshot_checks(payload):
+    """Known answers reviewed by hand for Sep 2023 to Aug 2026 at revision d7ce996. Not applicable to other data."""
+    require = builder.require
+    rows = payload["incidents"]
+    by_id = {r["incident_id"]: r for r in rows}
+    regions = Counter(r["region"] for r in rows)
+    require(len(rows) == 5865, "Snapshot must contain 5,865 distinct incidents")
+    require(len({r["facility_rn"] for r in rows}) == 1158, "Expected 1,158 RNs")
+    require(len(regions) == 16, "Expected 16 TCEQ regions")
+    require(len({r["county"] for r in rows}) == 145, "Expected 145 counties as filed")
+    for region, n in {"REGION 07 - MIDLAND": 2820, "REGION 10 - BEAUMONT": 333, "REGION 15 - HARLINGEN": 5}.items():
+        require(regions[region] == n, f"Unexpected count in {region}")
+    final = sorted((r for r in rows if r["default_eligible"] and r["total_pounds"] is not None), key=lambda r: Decimal(r["total_pounds"]), reverse=True)
+    require(final[0]["incident_id"] == "423364" and Decimal(final[0]["total_pounds"]) == Decimal("1888431"), "Default statewide leader changed")
+    require(max(rows, key=lambda r: Decimal(r["total_pounds"] or "-1"))["incident_id"] == "459905", "All-filings leader changed")
+    require(by_id["459905"]["filing_warnings"], "Projected-end warning missing")
+    for rn, count in {"RN102584026": 20, "RN100209451": 18, "RN102457520": 44}.items():
+        require(sum(r["facility_rn"] == rn for r in rows) == count, f"Facility count changed: {rn}")
+    valero = [r for r in rows if r["facility_rn"] == "RN102584026"]
+    require(max(valero, key=lambda r: Decimal(r["total_pounds"]))["incident_id"] == "455167", "Valero largest incident changed")
+    r = by_id["455167"]
+    require(Decimal(r["total_pounds"]) == Decimal("157486.21"), "All-pollutant decimal lost")
+    require(Decimal(r["pollutants"]["Sulfur dioxide"]["pounds"]) == Decimal("76170.30") and r["pollutants"]["Sulfur dioxide"]["entry_count"] == 24, "Sulfur dioxide check failed")
+    require(Decimal(r["pollutants"]["Benzene"]["pounds"]) == Decimal("8.75") and r["pollutants"]["Benzene"]["entry_count"] == 2, "Benzene check failed")
+    benzene = sorted((r for r in valero if r["pollutants"].get("Benzene", {}).get("pounds") is not None), key=lambda r: Decimal(r["pollutants"]["Benzene"]["pounds"]), reverse=True)
+    require([r["incident_id"] for r in benzene] == ["455167", "433865", "412281", "429041", "448128"], "Valero benzene order failed")
+    require([Decimal(r["pollutants"]["Benzene"]["pounds"]) for r in benzene] == list(map(Decimal, ["8.75", "8.07", "3.84", "3.07", "2.66"])), "Benzene masses failed")
+    require(by_id["456921"]["report_type"] == "FINAL" and by_id["456921"]["incident_status"] == "OPEN", "Independent filing and incident labels failed")
+    require(by_id["458089"]["report_type"] == "INITIAL", "Motiva initial label failed")
+    require({"455708", "457831", "456805"}.issubset({r["incident_id"] for r in payload["reviews"]}), "Known version conflicts were not held")
+
+
 def integration(root):
     first, checks = builder.prepare(root)
     second, _ = builder.prepare(root)
     assert builder.encode(first) == builder.encode(second), "Incident data changed on repeat build"
     by_id = {r["incident_id"]: r for r in first["incidents"]}
-    assert len(first["reviews"]) == 4
     for review in first["reviews"]:
         r = by_id[review["incident_id"]]
         assert r["pollutants"][review["pollutant"]]["pounds"] is None
         assert r["total_pounds"] is not None and r["cause"]
-    row = by_id["423364"]
-    assert row["county"] == "WINKLER" and row["region"] == "REGION 07 - MIDLAND"
-    assert row["event_type"] == "AIR STARTUP"
-    assert row["source_entries"] and all(r["source_rows"]["export"] for r in first["incidents"])
-    print(json.dumps({"data_checks": checks, "repeat_data": "identical", "held_amounts": "excluded; incidents retained"}, indent=2))
+    assert all(r["source_rows"]["incidents"] and r["source_entries"] is not None for r in first["incidents"])
+    if first["window"] == builder.DEFAULT_WINDOW and first["source_revision"] == builder.REVIEWED_REVISION:
+        known_snapshot_checks(first)
+        assert len(first["reviews"]) == 4
+        row = by_id["423364"]
+        assert row["county"] == "WINKLER" and row["region"] == "REGION 07 - MIDLAND" and row["event_type"] == "AIR STARTUP"
+        known = "passed"
+    else:
+        known = "skipped: the saved inputs are not the reviewed revision and window"
+    print(json.dumps({"known_answers": known, "data_checks": checks, "repeat_data": "identical", "held_amounts": "excluded; incidents retained"}, indent=2))
 
 
 if __name__ == "__main__":

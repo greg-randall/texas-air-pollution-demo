@@ -1,0 +1,7 @@
+[
+  {"name": "Carbon monoxide", "spellings": ["Carbon Monoxide", "CO", "CO (Startup/Shutdown)"]},
+  {"name": "Sulfur dioxide", "spellings": ["Sulfur dioxide", "SO2", "SULFER DIOXIDE", "Sulfur dioxide (anhydrous)"]},
+  {"name": "Benzene", "spellings": ["Benzene"]},
+  {"name": "Hydrogen sulfide", "spellings": ["Hydrogen Sulfide", "H2S", "HPV HYDROGEN SULFIDE"]},
+  {"name": "Ammonia", "spellings": ["Ammonia", "NH3", "Ammonia, anhydrous", "Anhydrous ammonia"]}
+]

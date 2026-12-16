@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build the private Texas snapshot using only saved files and Python's stdlib."""
+"""Build the Texas air pollution database and page from the saved public files, using only Python's stdlib."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import io
@@ -13,18 +13,51 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import sys
 import zipfile
 
-WINDOW = {"start": "2023-09-01", "end": "2026-08-31"}
-ALIASES = {"benzene": "Benzene", "sulfur dioxide": "Sulfur dioxide", "so2": "Sulfur dioxide",
-           "carbon monoxide": "Carbon monoxide", "co": "Carbon monoxide"}
+import fetch_sources
+
+DEFAULT_WINDOW = {"start": "2023-09-01", "end": "2026-08-31"}
+DETAIL_URL = "https://www2.tceq.texas.gov/oce/eer/index.cfm?fuseaction=main.getDetails&target="
+# Incident columns carried into every record, plus the cause narrative.
+INCIDENT_FIELDS = ["incident_id", "owner_name", "regulated_entity_name", "county", "event_type", "event_start",
+                   "event_end", "event_duration", "incident_status", "report_type",
+                   "latitude", "longitude", "geocode_source", "physical_location", "cause"]
+# Left out of the all-pollutant pound total (still listed in the chemical list and saved entries).
+NOT_COUNTED = {"carbon dioxide", "nitrogen", "water", "water (h2o)"}
+# Fields only needed when one incident is opened; the list endpoint leaves them out.
+HEAVY_FIELDS = ("source_entries", "chemicals_detail")
+HEAVY_MEASURE_FIELDS = ("delivered_entries", "repeated_points")
 DISPLAY = {"RN102584026": "Valero Port Arthur refinery", "RN100209451": "Motiva Port Arthur refinery",
            "RN102457520": "TotalEnergies Port Arthur refinery"}
-SOURCE_REVISION = "d7ce9965c7d0a5039b139328898348cc55bd5db9"
-INPUTS = {"export": "research/mail/texas_releases_2023-09_to_2026-08.csv",
-          "master": "research/greg-master-index.zip", "contaminants": "research/greg-incident-contaminants.zip"}
+# The revision test_dashboard.py's known-answer checks were reviewed against.
+REVIEWED_REVISION = "d7ce9965c7d0a5039b139328898348cc55bd5db9"
+INPUTS = {"incidents": "research/greg-incidents.zip",
+          "master": "research/greg-master-index.zip", "contaminants": "research/greg-incident-contaminants.zip",
+          "aliases": "research/greg-contaminant-aliases-conservative.yaml"}
 CONSUMER = "texas-air-pollution-dashboard"
+# TCEQ: a final report is due two weeks after an event ends, and if none is filed the initial report stands as the final one
+# (Form 10360 instructions). An initial-only incident is treated as final once that deadline has passed.
+FINAL_REPORT_DAYS = 14
+
+
+def load_pollutants(path):
+    """Pollutants the page can rank, from pollutants.json: {casefolded spelling: name}. A spelling may count once."""
+    aliases = {}
+    for entry in json.loads(path.read_text()):
+        for spelling in entry["spellings"] + [entry["name"]]:
+            key = spelling.strip().casefold()
+            require(aliases.get(key, entry["name"]) == entry["name"], f"'{spelling}' is listed under two pollutants")
+            aliases[key] = entry["name"]
+    return aliases
+
+
+def long_date(iso_day):
+    d = datetime.strptime(iso_day, "%Y-%m-%d")
+    return f"{d:%B} {d.day}, {d.year}"
 
 
 def require(ok, message):
@@ -42,6 +75,55 @@ def sha(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+POLLUTANT_FILE = Path(__file__).with_name("pollutants.json")
+ALIASES = load_pollutants(POLLUTANT_FILE)
+LISTED = set(ALIASES.values())
+# Other pollutants: {casefolded spelling: casefolded canonical name} and {casefolded canonical name: canonical name},
+# filled by load_merges() from the compilation's conservative alias list.
+MERGES, MERGE_LABELS = {}, {}
+
+
+def load_merges(path):
+    """Fill MERGES and MERGE_LABELS from the compilation's conservative alias list (canonical name -> filed spellings).
+
+    The listed pollutants keep the spellings in pollutants.json. A spelling the list files under one of them that
+    pollutants.json does not count is not merged; it is returned as (listed pollutant, spelling) so the build can show it.
+    """
+    import yaml
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    require(isinstance(raw, dict), f"{path.name} is not a list of canonical names with their spellings")
+    MERGES.clear()
+    MERGE_LABELS.clear()
+    owner, not_counted = {}, []
+    for canonical, spellings in raw.items():
+        require(isinstance(spellings, list) and all(isinstance(s, str) for s in spellings),
+                f"{path.name}: '{canonical}' must have a list of text spellings")
+        key = canonical.strip().casefold()
+        for spelling in [canonical] + spellings:
+            folded = spelling.strip().casefold()
+            require(owner.setdefault(folded, canonical) == canonical,
+                    f"{path.name}: '{spelling}' is listed under both '{owner[folded]}' and '{canonical}'")
+            if folded in ALIASES:
+                continue
+            if key in ALIASES:
+                not_counted.append((ALIASES[key], spelling))
+            else:
+                MERGES[folded] = key
+        if key not in ALIASES:
+            MERGE_LABELS[key] = canonical
+    return not_counted
+
+
+def pollutant_key(name):
+    """Listed pollutants use their listed name; others use the alias list's canonical name, else the casefolded spelling."""
+    folded = name.strip().casefold()
+    return ALIASES.get(folded) or MERGES.get(folded, folded)
+
+
+def text(value):
+    return encode(value).decode().rstrip("\n")
 
 
 def number(value):
@@ -72,13 +154,104 @@ def zip_rows(path, expected):
             yield from enumerate(csv.DictReader(f), 2)
 
 
-def detail_entries(text):
+def pm_size(name):
+    """Which particulate measure a contaminant name is, or None. PM10 and PM2.5 are subsets of total PM."""
+    n = name.lower()
+    if n in ("pm2.5", "hpv particulate matter < 2.5 um"):
+        return "2.5"
+    if n in ("pm10", "hpv particulate matter < 10 um"):
+        return "10"
+    return "total" if n == "particulate matter" else None
+
+
+def pound_summary(rows):
+    """All-pollutant pounds and the chemical list for one incident's contaminant rows (CSV order matters).
+
+    Sums every POUNDS row except carbon dioxide, nitrogen and water, counting each particulate measure once per
+    emission point (the largest of PM, PM10, PM2.5). Plain float arithmetic on purpose: the saved page was built
+    this way and decimals must match.
+    """
+    total, particulates, chemicals = 0.0, {}, []
+    for r in rows:
+        name, units, raw = r["contaminant"].strip(), r["units"].strip(), r["est_quantity"].strip()
+        try:
+            qty = float(raw)
+        except ValueError:
+            qty = None
+        chemicals.append((qty or 0.0, f"{name}: {raw or '(qty unknown)'} {units}".strip()))
+        if units != "POUNDS" or qty is None:
+            continue
+        if name.lower() in NOT_COUNTED:
+            continue
+        size = pm_size(name)
+        if size:
+            sizes = particulates.setdefault((r["epn"], r["ep_name"]), defaultdict(float))
+            sizes[size] += qty
+        else:
+            total += qty
+    for sizes in particulates.values():
+        total += max(sizes.values())
+    detail = "; ".join(text for _, text in sorted(chemicals, key=lambda c: -c[0]))
+    return repr(round(total, 4)), detail
+
+
+def pollutant_report(contaminants):
+    """Per-spelling and unranked pound-entry totals across every filing of the window's incidents."""
+    ranked, unranked = defaultdict(dict), {}
+    for incident_id, rows in contaminants.items():
+        for _, r in rows:
+            if r["units"].strip().upper() != "POUNDS":
+                continue
+            name = r["contaminant"].strip()
+            pollutant = ALIASES.get(name.casefold())
+            if pollutant:
+                entry = ranked[pollutant].setdefault(name, {"incidents": set(), "pounds": Decimal(0)})
+            else:
+                entry = unranked.setdefault(name.casefold(), {"name": name, "incidents": set(), "pounds": Decimal(0)})
+            entry["incidents"].add(incident_id)
+            quantity = number(r["est_quantity"])
+            if quantity is not None:
+                entry["pounds"] += quantity
+
+    def flat(label, entry):
+        return {label: entry.get(label), "incidents": len(entry["incidents"]), "pounds": decimal_text(entry["pounds"])}
+
+    return {"scope": "Pound entries of every filing version of the window's incidents; the page ranks one version.",
+            "ranked": {p: sorted((flat("spelling", {**e, "spelling": n}) for n, e in spellings.items()),
+                                 key=lambda x: (-x["incidents"], x["spelling"]))
+                       for p, spellings in sorted(ranked.items())},
+            "unranked": sorted((flat("name", e) for e in unranked.values()), key=lambda x: (-x["incidents"], x["name"]))}
+
+
+def load_incidents(path, window):
+    """Incidents whose start date falls in the window, keyed by ID, with their CSV record numbers."""
+    csv.field_size_limit(sys.maxsize)
+    found, duplicates, unparseable = {}, [], []
+    seen, days = set(), []
+    for line, r in zip_rows(path, "incidents.csv"):
+        iso = date(r["event_start"])
+        if iso is None:
+            unparseable.append(r["incident_id"])
+        else:
+            seen.add(r["incident_id"])
+            days.append(iso[:10])
+        if iso is not None and window["start"] <= iso[:10] <= window["end"]:
+            if r["incident_id"] in found:
+                duplicates.append(r["incident_id"])
+            found[r["incident_id"]] = (line, r)
+    coverage = {"incidents_in_file": len(seen), "earliest_start": min(days), "latest_start": max(days)}
+    return found, duplicates, unparseable, coverage
+
+
+def detail_entries(text, key=None):
+    """Pound entries in a chemical list, by pollutant. Listed pollutants only unless a key function is given."""
+    key = key or (lambda name: ALIASES.get(name.casefold()))
     result = defaultdict(list)
     for index, part in enumerate(text.split(";"), 1):
         if ":" not in part:
             continue
         name, quantity_unit = part.rsplit(":", 1)
-        pollutant = ALIASES.get(name.strip().casefold())
+        pollutant = key(name.strip())
         if not pollutant:
             continue
         m = re.fullmatch(r"\s*(\S+)\s+(.*?)\s*", quantity_unit)
@@ -88,34 +261,62 @@ def detail_entries(text):
     return result
 
 
-def prepare(root):
+def prepare(root, window=None):
+    window = window or DEFAULT_WINDOW
     inputs = {k: {"filename": v, "sha256": sha(root / v), "bytes": (root / v).stat().st_size}
               for k, v in INPUTS.items()}
     manifest_path = root / "research/greg-contaminants-manifest.jsonl"
     supplier_manifest = [json.loads(line) for line in manifest_path.read_text().splitlines() if line.strip()]
-    source = [r for r in supplier_manifest if r["path"] == "greg-incident-contaminants.zip"]
-    require(len(source) == 1, "Supplier contaminant revision is ambiguous")
-    require(source[0]["sha256"] == inputs["contaminants"]["sha256"], "Contaminant ZIP differs from saved supplier manifest")
-    require(SOURCE_REVISION in source[0]["url"], "Supplier revision changed; review the new snapshot")
-    inputs["contaminants"]["source_url"] = source[0]["url"]
-    inputs["contaminants"]["retrieved"] = source[0].get("retrieved")
+    revisions = set()
+    for key, saved_as in (("contaminants", "greg-incident-contaminants.zip"), ("incidents", "greg-incidents.zip"),
+                          ("master", "greg-master-index.zip"), ("aliases", "greg-contaminant-aliases-conservative.yaml")):
+        source = [r for r in supplier_manifest if r["path"] == saved_as]
+        require(len(source) == 1, f"Supplier {key} revision is ambiguous")
+        require(source[0]["sha256"] == inputs[key]["sha256"],
+                f"{key} ZIP differs from the saved supplier manifest; run fetch_sources.py")
+        found_revision = re.search(r"/tceq-air-quality-events/([0-9a-f]{40})/", source[0]["url"])
+        require(found_revision, f"No commit hash in the {key} source URL")
+        revisions.add(found_revision[1])
+        inputs[key]["source_url"] = source[0]["url"]
+        inputs[key]["retrieved"] = source[0].get("retrieved")
+    require(len(revisions) == 1, "Input files come from different revisions; run fetch_sources.py")
+    revision = revisions.pop()
+    inputs["aliases"]["listed_pollutant_spellings_not_counted"] = [list(x) for x in load_merges(root / INPUTS["aliases"])]
 
-    with (root / INPUTS["export"]).open(encoding="utf-8-sig", newline="") as f:
-        exported = list(enumerate(csv.DictReader(f), 2))
-    require(len(exported) == 5865, "Expected revised 5,865-row export")
-    by_id = {r["incident_id"]: (line, r) for line, r in exported}
-    require(len(by_id) == len(exported), "Duplicate incident IDs in delivered export")
+    latest, earliest = window["end"] == "latest", window["start"] == "earliest"
+    scan = {"start": "0000-01-01" if earliest else window["start"], "end": "9999-12-31" if latest else window["end"]}
+    found, duplicates, unparseable, coverage = load_incidents(root / INPUTS["incidents"], scan)
+    require(found, "No incidents start inside the window")
+    if earliest:
+        window = {"start": coverage["earliest_start"], "end": window["end"]}
+    if latest:
+        # The window ends at the newest incident start in the data, never later than today.
+        starts = {i: date(r["event_start"])[:10] for i, (_, r) in found.items()}
+        end = min(max(starts.values()), datetime.now().date().isoformat())
+        inputs["incidents"]["start_after_today_excluded"] = sorted((i for i in found if starts[i] > end), key=int)
+        found = {i: v for i, v in found.items() if starts[i] <= end}
+        window = {"start": window["start"], "end": end}
+    # What exists in the source file versus what this build carries, so the page can say so.
+    inputs["incidents"]["source_coverage"] = {**coverage, "included_in_build": len(found)}
+    # Surfaced, not dropped: starts that cannot be dated cannot be placed in any window.
+    inputs["incidents"]["unparseable_start_incident_ids"] = sorted(unparseable, key=int)
+    inputs["incidents"]["duplicate_ids_in_window"] = sorted(set(duplicates), key=int)
     master = defaultdict(list)
     for line, r in zip_rows(root / INPUTS["master"], "eer_master_all.csv"):
-        if r["INCIDENT NO."] in by_id:
+        if r["INCIDENT NO."] in found:
             master[r["INCIDENT NO."]].append((line, r))
-    require(set(master) == set(by_id), "Some export incidents lack a master-index row")
+    require(set(master) == set(found), "Some incidents lack a master-index row")
     contaminants = defaultdict(list)
     for line, r in zip_rows(root / INPUTS["contaminants"], "incident_contaminants.csv"):
-        if r["incident_id"] in by_id:
+        if r["incident_id"] in found:
             contaminants[r["incident_id"]].append((line, r))
+    by_id = {}
+    for incident_id, (line, source_row) in found.items():
+        total_text, chemicals_detail = pound_summary([r for _, r in contaminants[incident_id]])
+        by_id[incident_id] = (line, {**{k: source_row[k] for k in INCIDENT_FIELDS}, "total_pounds": total_text,
+                                     "chemicals_detail": chemicals_detail, "tceq_url": DETAIL_URL + incident_id})
 
-    incidents, reviews = [], []
+    incidents, reviews, extras = [], [], []
     entry_fields = ["report_type", "report_date", "ep_name", "epn", "contaminant", "est_quantity", "units",
                     "emission_limit", "limit_units", "authorization"]
     for incident_id in sorted(by_id, key=int):
@@ -125,16 +326,17 @@ def prepare(root):
         rn, region = next(iter(joins))
         require(bool(rn) and bool(region), f"{incident_id}: missing RN or region")
         iso = date(raw["event_start"])
-        require(iso is not None and WINDOW["start"] <= iso[:10] <= WINDOW["end"], f"{incident_id}: start outside date window")
+        require(iso is not None and window["start"] <= iso[:10] <= window["end"], f"{incident_id}: start outside date window")
         total = number(raw["total_pounds"])
         require(total is None or total >= 0, f"{incident_id}: negative all-pollutant mass")
         all_entries = [{**{f: r[f] for f in entry_fields}, "source_row": n}
                        for n, r in contaminants[incident_id]]
         matching = [r for r in all_entries if r["report_type"] == raw["report_type"]]
-        delivered = detail_entries(raw["chemicals_detail"])
+        delivered = detail_entries(raw["chemicals_detail"], pollutant_key)
+        present = {pollutant_key(r["contaminant"]) for r in all_entries if r["units"].strip().upper() == "POUNDS"}
         pollutants = {}
-        for pollutant in sorted(set(ALIASES.values())):
-            entries = [r for r in matching if ALIASES.get(r["contaminant"].strip().casefold()) == pollutant
+        for pollutant in sorted(present | set(delivered)):
+            entries = [r for r in matching if pollutant_key(r["contaminant"]) == pollutant
                        and r["units"].strip().upper() == "POUNDS"]
             reported = delivered.get(pollutant, [])
             if not entries and not reported:
@@ -151,12 +353,12 @@ def prepare(root):
             # Compare multisets, not totals: equal sums can hide a missing or repeated entry.
             if Counter(quantities) != Counter(number(r["quantity"]) for r in reported):
                 all_versions = [r for r in all_entries
-                                if ALIASES.get(r["contaminant"].strip().casefold()) == pollutant
+                                if pollutant_key(r["contaminant"]) == pollutant
                                 and r["units"].strip().upper() == "POUNDS"]
                 if len({r["report_type"] for r in all_versions}) > 1 and Counter(number(r["est_quantity"]) for r in all_versions) == Counter(number(r["quantity"]) for r in reported):
-                    reasons.append("Chemical list in Greg’s export combines INITIAL and FINAL filing rows")
+                    reasons.append("Chemical list combines INITIAL and FINAL filing rows")
                 else:
-                    reasons.append("Delivered chemical detail differs from matching filing-version entries")
+                    reasons.append("Chemical list differs from matching filing-version entries")
             signatures = [tuple(r[f] for f in entry_fields) for r in entries]
             if len(set(signatures)) != len(signatures):
                 reasons.append("Repeated identical entries at the same emission point")
@@ -172,6 +374,11 @@ def prepare(root):
                        "delivered_pounds": decimal_text(sum((number(r["quantity"]) for r in reported), Decimal(0))) if reported and all(r["decimal"] is not None for r in reported) else None,
                        "repeated_points": [{"epn": k[0], "name": k[1], "contaminant": k[2], "count": n}
                                            for k, n in repeated_points.items() if n > 1]}
+            if pollutant not in LISTED:
+                # Any other pollutant is kept in the database for search, not in the incident record.
+                extras.append((pollutant, int(incident_id), measure["pounds"], measure["status"], measure["entry_count"],
+                               text(measure["reasons"]), text(measure["source_rows"])))
+                continue
             pollutants[pollutant] = measure
             if reasons:
                 reviews.append({"incident_id": incident_id, "facility_rn": rn, "pollutant": pollutant,
@@ -182,54 +389,70 @@ def prepare(root):
                                 "delivered_entries": reported, "tceq_url": raw["tceq_url"]})
         end = date(raw["event_end"])
         exclusions = []
-        if raw["report_type"] != "FINAL": exclusions.append("Initial estimate" if raw["report_type"] == "INITIAL" else "Not a final filing")
+        initial_stands = (raw["report_type"] == "INITIAL" and bool(end) and end[:10] <= window["end"]
+                          and (datetime.strptime(end[:10], "%Y-%m-%d") + timedelta(days=FINAL_REPORT_DAYS)).strftime("%Y-%m-%d")
+                          <= window["end"])
+        if raw["report_type"] != "FINAL" and not initial_stands:
+            exclusions.append("Initial estimate" if raw["report_type"] == "INITIAL" else "Not a final filing")
         if not end: exclusions.append("Unknown event end")
-        elif end[:10] > WINDOW["end"]: exclusions.append("Projected end after August 31, 2026")
+        elif end[:10] > window["end"]: exclusions.append(f"Projected end after {long_date(window['end'])}")
         incidents.append({**raw, "iso": iso, "end_iso": end, "facility_rn": rn, "region": region,
                           "facility_name": DISPLAY.get(rn, raw["regulated_entity_name"]),
                           "total_pounds": decimal_text(total), "pollutants": pollutants,
-                          "default_eligible": not exclusions, "filing_warnings": exclusions,
-                          "source_rows": {"export": line, "master": [n for n, _ in master[incident_id]]},
+                          "default_eligible": not exclusions, "filing_warnings": exclusions, "initial_stands_as_final": initial_stands,
+                          "source_rows": {"incidents": line, "master": [n for n, _ in master[incident_id]]},
                           "source_entries": all_entries})
-    payload = {"schema_version": 1, "consumer": CONSUMER, "window": WINDOW, "source_revision": SOURCE_REVISION,
+    spellings = defaultdict(Counter)
+    for rows in contaminants.values():
+        for _, r in rows:
+            if r["units"].strip().upper() == "POUNDS":
+                spellings[pollutant_key(r["contaminant"])][r["contaminant"].strip()] += 1
+    counts = Counter(key for key, *_ in extras)
+    for r in incidents:
+        counts.update(r["pollutants"].keys())
+    def label(key):
+        # Names containing a semicolon split in the chemical list; those fragments have no filed spelling.
+        if key in LISTED:
+            return key
+        if key in MERGE_LABELS:
+            return MERGE_LABELS[key]
+        if not spellings[key]:
+            return key
+        return min(spellings[key], key=lambda n: (-spellings[key][n], n))
+
+    pollutant_index = [{"key": key, "label": label(key), "incidents": n, "listed": key in LISTED}
+                       for key, n in sorted(counts.items())]
+    payload = {"schema_version": 1, "consumer": CONSUMER, "window": window, "source_revision": revision,
+               "measures": sorted(extras), "pollutant_index": pollutant_index,
                "inputs": inputs, "incidents": incidents, "reviews": reviews,
+               "pollutants": list(dict.fromkeys(ALIASES.values())),
+               "pollutant_report": pollutant_report(contaminants),
                "row_reference": "1-based CSV record number including header; ZIP rows name the inner CSV"}
     checks = validate(payload)
     return payload, checks
 
 
 def validate(payload):
+    """Checks that hold for any data; known-answer checks for a reviewed snapshot live in test_dashboard.py."""
     rows = payload["incidents"]
     by_id = {r["incident_id"]: r for r in rows}
+    require(len(rows) == len(by_id), "Duplicate incident IDs in snapshot")
+    held = 0
+    for r in rows:
+        total = None if r["total_pounds"] is None else Decimal(r["total_pounds"])
+        require(bool(r["facility_rn"]) and bool(r["region"]) and bool(r["county"]), f"{r['incident_id']}: missing place")
+        for name, m in r["pollutants"].items():
+            held += m["status"] == "review"
+            require((m["status"] == "review") == bool(m["reasons"]), f"{r['incident_id']} {name}: status and reasons disagree")
+            require((m["pounds"] is None) == (m["status"] == "review"), f"{r['incident_id']} {name}: amount and status disagree")
+            # A pollutant's matching entries are a subset of the rows the all-pollutant total sums.
+            if m["pounds"] is not None and total is not None:
+                require(Decimal(m["pounds"]) <= total + Decimal("0.01"), f"{r['incident_id']} {name}: exceeds incident total")
+    require(held == len(payload["reviews"]), "Withheld amounts and review list disagree")
     regions = Counter(r["region"] for r in rows)
-    require(len(rows) == len(by_id) == 5865, "Snapshot must contain 5,865 distinct incidents")
-    require(len({r["facility_rn"] for r in rows}) == 1158, "Expected 1,158 RNs")
-    require(len(regions) == 16, "Expected 16 TCEQ regions")
-    require(len({r["county"] for r in rows}) == 145, "Expected 145 counties as filed")
-    for region, n in {"REGION 07 - MIDLAND": 2820, "REGION 10 - BEAUMONT": 333, "REGION 15 - HARLINGEN": 5}.items():
-        require(regions[region] == n, f"Unexpected count in {region}")
-    final = sorted((r for r in rows if r["default_eligible"] and r["total_pounds"] is not None), key=lambda r: Decimal(r["total_pounds"]), reverse=True)
-    require(final[0]["incident_id"] == "423364" and Decimal(final[0]["total_pounds"]) == Decimal("1888431"), "Default statewide leader changed")
-    require(max(rows, key=lambda r: Decimal(r["total_pounds"] or "-1"))["incident_id"] == "459905", "All-filings leader changed")
-    require(by_id["459905"]["filing_warnings"], "Projected-end warning missing")
-    for rn, count in {"RN102584026": 20, "RN100209451": 18, "RN102457520": 44}.items():
-        require(sum(r["facility_rn"] == rn for r in rows) == count, f"Facility count changed: {rn}")
-    valero = [r for r in rows if r["facility_rn"] == "RN102584026"]
-    require(max(valero, key=lambda r: Decimal(r["total_pounds"]))["incident_id"] == "455167", "Valero largest incident changed")
-    r = by_id["455167"]
-    require(Decimal(r["total_pounds"]) == Decimal("157486.21"), "All-pollutant decimal lost")
-    require(Decimal(r["pollutants"]["Sulfur dioxide"]["pounds"]) == Decimal("76170.30") and r["pollutants"]["Sulfur dioxide"]["entry_count"] == 24, "Sulfur dioxide check failed")
-    require(Decimal(r["pollutants"]["Benzene"]["pounds"]) == Decimal("8.75") and r["pollutants"]["Benzene"]["entry_count"] == 2, "Benzene check failed")
-    benzene = sorted((r for r in valero if r["pollutants"].get("Benzene", {}).get("pounds") is not None), key=lambda r: Decimal(r["pollutants"]["Benzene"]["pounds"]), reverse=True)
-    require([r["incident_id"] for r in benzene] == ["455167", "433865", "412281", "429041", "448128"], "Valero benzene order failed")
-    require([Decimal(r["pollutants"]["Benzene"]["pounds"]) for r in benzene] == list(map(Decimal, ["8.75", "8.07", "3.84", "3.07", "2.66"])), "Benzene masses failed")
-    require(by_id["456921"]["report_type"] == "FINAL" and by_id["456921"]["incident_status"] == "OPEN", "Independent filing and incident labels failed")
-    require(by_id["458089"]["report_type"] == "INITIAL", "Motiva initial label failed")
-    require({"455708", "457831", "456805"}.issubset({r["incident_id"] for r in payload["reviews"]}), "Known version conflicts were not held")
-    return {"result": "passed", "incidents": len(rows), "facilities": 1158, "regions": dict(sorted(regions.items())),
-            "counties": 145, "default_incidents": len(final), "pollutant_amounts_held": len(payload["reviews"]),
-            "default_first": "423364", "all_filings_first": "459905", "port_arthur_counts": [20, 18, 44],
-            "benzene_ids": [r["incident_id"] for r in benzene]}
+    return {"result": "passed", "incidents": len(rows), "facilities": len({r["facility_rn"] for r in rows}),
+            "regions": dict(sorted(regions.items())), "counties": len({r["county"] for r in rows}),
+            "default_incidents": sum(r["default_eligible"] for r in rows), "pollutant_amounts_held": held}
 
 
 def atomic_write(path, content):
@@ -238,48 +461,155 @@ def atomic_write(path, content):
     os.replace(temp, path)
 
 
-def build(root, output):
-    payload, checks = prepare(root)
-    data = encode(payload)
-    version = hashlib.sha256(data).hexdigest()
-    template = Path(__file__).with_name("dashboard.html")
-    require(template.is_file(), "dashboard.html must sit beside build_dashboard.py")
-    manifest = {"consumer": CONSUMER, "data_version": version, "source_revision": SOURCE_REVISION,
-                "built_at": datetime.now(timezone.utc).isoformat(), "command": "python3 build_dashboard.py",
-                "invocation": sys.argv, "window": WINDOW, "inputs": payload["inputs"], "checks": checks,
-                "builder_sha256": sha(Path(__file__)), "template_sha256": sha(template),
-                "supplier_manifest_sha256": sha(root / "research/greg-contaminants-manifest.jsonl"),
-                "provenance": {"carries": "ids", "how": "Every incident carries RN, incident ID, TCEQ URL, export and master record numbers; each saved contaminant entry carries its source record number. Input hashes identify the exact CSVs and ZIPs."}}
-    # Escape the HTML script end delimiter in source text without changing decoded JSON.
-    embedded = encode({**payload, "data_version": version}).decode().replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    html = template.read_text().replace("__DASHBOARD_DATA__", embedded)
-    require("__DASHBOARD_DATA__" not in html, "Unresolved template marker")
-    snapshot = output / "snapshots" / (version[:16] + "-" + sha(template)[:8])
-    manifest["snapshot"] = str(snapshot.relative_to(output))
-    snapshot.mkdir(parents=True, exist_ok=True)
-    # A completed version is immutable; timestamps are deliberately outside incident data.
-    for filename, content in [("incidents.json", data), ("source-manifest.json", encode(manifest)),
-                              ("review.json", encode(payload["reviews"])), ("index.html", html.encode())]:
-        atomic_write(snapshot / filename, content)
+SCHEMA = """
+CREATE TABLE incidents (
+    incident_id INTEGER PRIMARY KEY,
+    iso TEXT NOT NULL,
+    facility_rn TEXT NOT NULL,
+    lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail
+    full TEXT NOT NULL    -- JSON record with every saved contaminant entry
+);
+CREATE INDEX incidents_iso ON incidents (iso);
+CREATE INDEX incidents_rn ON incidents (facility_rn);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
+CREATE TABLE measures (  -- one row per incident and pollutant outside the listed five
+    pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, status TEXT NOT NULL,
+    entry_count INTEGER NOT NULL, reasons TEXT NOT NULL, source_rows TEXT NOT NULL,
+    PRIMARY KEY (pollutant, incident_id)
+) WITHOUT ROWID;
+CREATE TABLE pollutant_index (key TEXT PRIMARY KEY, label TEXT NOT NULL, incidents INTEGER NOT NULL, listed INTEGER NOT NULL);
+"""
+
+
+def lean(record):
+    slim = {k: v for k, v in record.items() if k not in HEAVY_FIELDS}
+    slim["pollutants"] = {p: {k: v for k, v in m.items() if k not in HEAVY_MEASURE_FIELDS}
+                          for p, m in record["pollutants"].items()}
+    return slim
+
+
+def write_db(path, payload, version, checks):
+    """Write the SQLite file beside its final name and swap it in, so a failed build leaves the old one."""
+    temp = path.with_name(path.name + ".pending")
+    temp.unlink(missing_ok=True)
+    db = sqlite3.connect(temp)
+    try:
+        db.executescript(SCHEMA)
+        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?)",
+                       ((int(r["incident_id"]), r["iso"], r["facility_rn"], text(lean(r)), text(r))
+                        for r in payload["incidents"]))
+        db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?)", payload["measures"])
+        db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
+                       ((e["key"], e["label"], e["incidents"], int(e["listed"])) for e in payload["pollutant_index"]))
+        meta = {"schema_version": payload["schema_version"], "consumer": payload["consumer"],
+                "window": payload["window"], "source_revision": payload["source_revision"],
+                "data_version": version, "inputs": payload["inputs"], "checks": checks,
+                "reviews": payload["reviews"], "row_reference": payload["row_reference"],
+                "pollutants": payload["pollutants"]}
+        db.executemany("INSERT INTO meta VALUES (?, ?)", [(k, text(v)) for k, v in sorted(meta.items())])
+        db.commit()
+    finally:
+        db.close()
+    os.replace(temp, path)
+
+
+def progress(message):
+    print(f"[{datetime.now():%H:%M:%S}] {message}", file=sys.stderr, flush=True)
+
+
+def build(root, output, window=None):
+    window = window or DEFAULT_WINDOW
+    progress("Reading the saved ZIPs; this takes a while on the E: drive...")
+    payload, checks = prepare(root, window)
+    window = payload["window"]  # resolves --end latest
+    progress(f"Prepared {len(payload['incidents'])} incidents; writing the database...")
+    digest = hashlib.sha256(encode({k: v for k, v in payload.items() if k != "measures"}))
+    for row in payload["measures"]:
+        digest.update(text(row).encode())
+    version = digest.hexdigest()
+    here = Path(__file__).resolve().parent
+    template, api = here / "dashboard.html", here / "api.php"
+    require(template.is_file() and api.is_file(), "dashboard.html and api.php must sit beside build_dashboard.py")
     output.mkdir(parents=True, exist_ok=True)
-    atomic_write(output / "source-manifest.json", encode(manifest))
-    atomic_write(output / "data-checks.json", encode(checks))
-    atomic_write(output / "review.json", encode(payload["reviews"]))
-    atomic_write(output / "index.html", html.encode())
-    print(json.dumps({"page": str(output / "index.html"), "data_version": version, "checks": checks}, indent=2))
+    write_db(output / "incidents.db", payload, version, checks)
+    manifest = {"consumer": CONSUMER, "data_version": version, "source_revision": payload["source_revision"],
+                "built_at": datetime.now(timezone.utc).isoformat(), "command": "python3 build_dashboard.py",
+                "invocation": sys.argv, "window": window, "inputs": payload["inputs"], "checks": checks,
+                "builder_sha256": sha(Path(__file__)), "template_sha256": sha(template), "api_sha256": sha(api),
+                "pollutants_sha256": sha(POLLUTANT_FILE),
+                "database_sha256": sha(output / "incidents.db"),
+                "supplier_manifest_sha256": sha(root / "research/greg-contaminants-manifest.jsonl"),
+                "provenance": {"carries": "ids", "how": "Every incident carries RN, incident ID, TCEQ URL, incident-file and master record numbers; each saved contaminant entry carries its source record number. Input hashes identify the exact CSVs and ZIPs."}}
+    for name, content in [("source-manifest.json", encode(manifest)), ("data-checks.json", encode(checks)),
+                          ("review.json", encode(payload["reviews"])),
+                          ("pollutant-report.json", encode(payload["pollutant_report"]))]:
+        atomic_write(output / name, content)
+    report = payload["pollutant_report"]
+    print("Spellings counted as each ranked pollutant (all filings): incidents, pounds", file=sys.stderr)
+    for pollutant, spellings in report["ranked"].items():
+        print(f"  {pollutant}: " + "; ".join(f"{x['spelling']} {x['incidents']}/{x['pounds']}" for x in spellings),
+              file=sys.stderr)
+    skipped = payload["inputs"]["aliases"]["listed_pollutant_spellings_not_counted"]
+    print(f"Alias list spellings filed under a listed pollutant that pollutants.json does not count ({len(skipped)}):",
+          file=sys.stderr)
+    for listed, spelling in skipped:
+        print(f"  {listed}: {spelling}", file=sys.stderr)
+    print(f"Most common pollutants not ranked ({len(report['unranked'])} names in all; see pollutant-report.json):",
+          file=sys.stderr)
+    for x in report["unranked"][:10]:
+        print(f"  {x['incidents']:>5} incidents  {x['pounds']:>14} lb  {x['name']}", file=sys.stderr)
+    for source in (template, api):
+        shutil.copyfile(source, output / ("index.html" if source == template else source.name))
+    print(json.dumps({"page": str(output / "index.html"), "database": str(output / "incidents.db"),
+                      "data_version": version, "checks": checks}, indent=2))
     return payload, manifest
+
+
+def refresh_page(output):
+    """Copy the current page and API into an existing build and record their hashes; the database is untouched."""
+    here = Path(__file__).resolve().parent
+    template, api = here / "dashboard.html", here / "api.php"
+    manifest_path = output / "source-manifest.json"
+    require(manifest_path.is_file() and (output / "incidents.db").is_file(), "No build to refresh; run a full build first")
+    manifest = json.loads(manifest_path.read_text())
+    shutil.copyfile(template, output / "index.html")
+    shutil.copyfile(api, output / "api.php")
+    manifest.update({"template_sha256": sha(template), "api_sha256": sha(api),
+                     "page_refreshed_at": datetime.now(timezone.utc).isoformat()})
+    atomic_write(manifest_path, encode(manifest))
+    print(json.dumps({"page_refreshed": str(output / "index.html"), "template_sha256": manifest["template_sha256"],
+                      "note": "builder_sha256 is the builder that wrote incidents.db"}, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--no-fetch", action="store_true",
+                        help="build from the files already in research/ without checking for newer data")
+    parser.add_argument("--page-only", action="store_true",
+                        help="refresh index.html and api.php in the existing build without rebuilding the database")
+    parser.add_argument("--start", default="earliest",
+                        help="first incident start date, YYYY-MM-DD, or 'earliest' for the oldest start in the data")
+    parser.add_argument("--end", default="latest",
+                        help="last incident start date, YYYY-MM-DD, or 'latest' for the newest start in the data")
     args = parser.parse_args()
     root = args.source_root.resolve()
     try:
-        build(root, (args.output or root / "build").resolve())
-    except (ValueError, OSError, KeyError, csv.Error, zipfile.BadZipFile) as exc:
-        print(f"VALIDATION FAILED — previous dashboard preserved: {exc}", file=sys.stderr)
+        if args.page_only:
+            refresh_page((args.output or root / "build").resolve())
+            return 0
+        window = {"start": args.start, "end": args.end}
+        for day in (v for v in window.values() if v not in ("earliest", "latest")):
+            datetime.strptime(day, "%Y-%m-%d")
+        require("earliest" in window.values() or "latest" in window.values() or window["start"] <= window["end"],
+                "--start must not be after --end")
+        if not args.no_fetch:
+            require(fetch_sources.fetch(root / "research") == 0,
+                    "could not check for newer data; rerun, or use --no-fetch to build from the saved files")
+        build(root, (args.output or root / "build").resolve(), window)
+    except (ValueError, OSError, KeyError, csv.Error, zipfile.BadZipFile, sqlite3.Error) as exc:
+        print(f"BUILD FAILED; previous output preserved: {exc}", file=sys.stderr)
         return 1
     return 0
 
