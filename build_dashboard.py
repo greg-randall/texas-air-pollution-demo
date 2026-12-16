@@ -517,6 +517,61 @@ def write_db(path, payload, version, checks):
     os.replace(temp, path)
 
 
+def short_version(version):
+    """The first 8 hex characters of the data version: the name of the pollutant file and the v= parameter."""
+    return version[:8]
+
+
+def json_for_html(obj):
+    """JSON safe inside a <script> element: every '</' becomes '<\\/' (still valid JSON, same value)."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+
+def boot_block(db_path, version):
+    """What the page needs at load, read from the finished database so a full build and --page-only agree."""
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        meta = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")}
+        titles = {}
+        for county, title in db.execute("SELECT DISTINCT json_extract(lean, '$.county'), json_extract(lean, '$.county_title')"
+                                        " FROM incidents"):
+            titles[county] = title
+        listed_counts = dict(db.execute("SELECT label, incidents FROM pollutant_index WHERE listed = 1"))
+    finally:
+        db.close()
+    require(meta["data_version"] == version, "The database was built for a different data version")
+    counties = sorted(({"value": c, "title": t} for c, t in titles.items()), key=lambda x: (x["title"], x["value"]))
+    return {"v": short_version(version),
+            "meta": {"window": meta["window"],
+                     "checks": {k: meta["checks"][k] for k in ("incidents", "default_incidents")},
+                     "pollutants": meta["pollutants"], "source_revision": meta["source_revision"],
+                     "data_version": version,
+                     "inputs": {"incidents": {"source_coverage": meta["inputs"]["incidents"]["source_coverage"]}}},
+            "counties": counties,
+            "listed_counts": {name: listed_counts[name] for name in meta["pollutants"]}}
+
+
+def write_pollutant_file(output, payload, version):
+    """pollutants-<v>.json: [[label, incidents], ...]; every older pollutants-*.json in output is removed."""
+    path = output / f"pollutants-{short_version(version)}.json"
+    rows = sorted(([e["label"], e["incidents"]] for e in payload["pollutant_index"]), key=lambda x: (-x[1], x[0]))
+    atomic_write(path, json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode())
+    for old in output.glob("pollutants-*.json"):
+        if old != path:
+            old.unlink()
+    return path
+
+
+BOOT_PLACEHOLDER = '<script type="application/json" id="boot">null</script>'
+
+
+def stamp_page(template, destination, boot):
+    page = template.read_text()
+    require(page.count(BOOT_PLACEHOLDER) == 1, "dashboard.html must hold the boot placeholder once")
+    atomic_write(destination, page.replace(
+        BOOT_PLACEHOLDER, '<script type="application/json" id="boot">' + json_for_html(boot) + "</script>").encode())
+
+
 def progress(message):
     print(f"[{datetime.now():%H:%M:%S}] {message}", file=sys.stderr, flush=True)
 
@@ -536,6 +591,8 @@ def build(root, output, window=None):
     require(template.is_file() and api.is_file(), "dashboard.html and api.php must sit beside build_dashboard.py")
     output.mkdir(parents=True, exist_ok=True)
     write_db(output / "incidents.db", payload, version, checks)
+    boot = boot_block(output / "incidents.db", version)
+    write_pollutant_file(output, payload, version)
     manifest = {"consumer": CONSUMER, "data_version": version, "source_revision": payload["source_revision"],
                 "built_at": datetime.now(timezone.utc).isoformat(), "command": "python3 build_dashboard.py",
                 "invocation": sys.argv, "window": window, "inputs": payload["inputs"], "checks": checks,
@@ -562,8 +619,8 @@ def build(root, output, window=None):
           file=sys.stderr)
     for x in report["unranked"][:10]:
         print(f"  {x['incidents']:>5} incidents  {x['pounds']:>14} lb  {x['name']}", file=sys.stderr)
-    for source in (template, api):
-        shutil.copyfile(source, output / ("index.html" if source == template else source.name))
+    stamp_page(template, output / "index.html", boot)
+    shutil.copyfile(api, output / "api.php")
     print(json.dumps({"page": str(output / "index.html"), "database": str(output / "incidents.db"),
                       "data_version": version, "checks": checks}, indent=2))
     return payload, manifest
@@ -576,7 +633,7 @@ def refresh_page(output):
     manifest_path = output / "source-manifest.json"
     require(manifest_path.is_file() and (output / "incidents.db").is_file(), "No build to refresh; run a full build first")
     manifest = json.loads(manifest_path.read_text())
-    shutil.copyfile(template, output / "index.html")
+    stamp_page(template, output / "index.html", boot_block(output / "incidents.db", manifest["data_version"]))
     shutil.copyfile(api, output / "api.php")
     manifest.update({"template_sha256": sha(template), "api_sha256": sha(api),
                      "page_refreshed_at": datetime.now(timezone.utc).isoformat()})

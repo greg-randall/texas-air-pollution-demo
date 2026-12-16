@@ -32,6 +32,55 @@ class ParsingTests(unittest.TestCase):
             self.assertEqual((root / "source-manifest.json").read_text(), "last manifest")
 
 
+class BootTests(unittest.TestCase):
+    VERSION = "ab12cd34" + "0" * 56
+
+    def make_db(self, folder):
+        path = folder / "incidents.db"
+        db = sqlite3.connect(path)
+        db.executescript(builder.SCHEMA)
+        for i, (county, title) in enumerate([("ZAVALA", "Zavala"), ("BEXAR", "Bexar"), ("BEXAR", "Bexar")]):
+            db.execute("INSERT INTO incidents VALUES (?, ?, ?, ?, ?)",
+                       (i, "2024-01-01", "RN1", json.dumps({"county": county, "county_title": title}), "{}"))
+        db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
+                       [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
+        meta = {"window": {"start": "2003-02-01", "end": "2026-08-31"}, "checks": {"incidents": 3, "default_incidents": 2, "x": 1},
+                "pollutants": ["Benzene"], "source_revision": "rev", "data_version": self.VERSION,
+                "inputs": {"incidents": {"source_coverage": {"included_in_build": 3}, "other": 1}}, "reviews": []}
+        db.executemany("INSERT INTO meta VALUES (?, ?)", [(k, json.dumps(v)) for k, v in meta.items()])
+        db.commit()
+        db.close()
+        return path
+
+    def test_short_version_and_json_for_html(self):
+        self.assertEqual(builder.short_version(self.VERSION), "ab12cd34")
+        text = builder.json_for_html({"a": "x</script><b>"})
+        self.assertNotIn("</", text)
+        self.assertIn("<\\/script>", text)
+        self.assertEqual(json.loads(text.replace("<\\/", "</")), {"a": "x</script><b>"})
+
+    def test_boot_block_holds_only_what_the_page_reads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            boot = builder.boot_block(self.make_db(Path(temp)), self.VERSION)
+        self.assertEqual(boot["v"], "ab12cd34")
+        self.assertEqual(boot["counties"], [{"value": "BEXAR", "title": "Bexar"}, {"value": "ZAVALA", "title": "Zavala"}])
+        self.assertEqual(boot["listed_counts"], {"Benzene": 7})
+        self.assertEqual(boot["meta"]["checks"], {"incidents": 3, "default_incidents": 2})
+        self.assertEqual(boot["meta"]["inputs"], {"incidents": {"source_coverage": {"included_in_build": 3}}})
+        self.assertEqual(set(boot["meta"]), {"window", "checks", "pollutants", "source_revision", "data_version", "inputs"})
+
+    def test_pollutant_file_is_sorted_versioned_and_replaces_older_ones(self):
+        payload = {"pollutant_index": [{"label": "Xylene", "incidents": 9}, {"label": "Benzene", "incidents": 7},
+                                       {"label": "Toluene", "incidents": 9}]}
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "pollutants-deadbeef.json").write_text("[]")
+            path = builder.write_pollutant_file(out, payload, self.VERSION)
+            self.assertEqual(path.name, "pollutants-ab12cd34.json")
+            self.assertEqual(json.loads(path.read_text()), [["Toluene", 9], ["Xylene", 9], ["Benzene", 7]])
+            self.assertEqual([p.name for p in out.glob("pollutants-*.json")], ["pollutants-ab12cd34.json"])
+
+
 class ExportColumnTests(unittest.TestCase):
     @staticmethod
     def row(name, quantity, units="POUNDS", epn="1", ep_name="Stack"):
