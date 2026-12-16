@@ -1,8 +1,8 @@
 # Texas air pollution events
 
-Static research demo covering incident start dates September 1, 2023 through August 31, 2026.
+Static research demo covering incident start dates February 1, 2003 through August 31, 2026.
 
-The page contains 5,865 reported incidents, including saved operator explanations and contaminant entries. Use Texas statewide for incident rankings and Facilities & refineries to find a facility. Quantities are operator estimates of mass, not health risk. Four conflicting pollutant amounts remain withheld; see review.json.
+The page contains 103,388 reported incidents, including saved operator explanations and contaminant entries. Use Texas statewide for incident rankings and Facilities & refineries to find a facility. Quantities are operator estimates of mass, not health risk. Five conflicting pollutant amounts remain withheld; see review.json.
 
 Data source: Greg Randall’s compilation of TCEQ incident filings, source revision d7ce9965c7d0a5039b139328898348cc55bd5db9: https://github.com/greg-randall/tceq-air-quality-events
 
@@ -10,7 +10,7 @@ Input hashes, source revision, coverage and producing command are recorded in so
 
 ## Rebuild and run
 
-The build needs Python 3 and nothing outside the standard library. Serving needs PHP 8 with the `sqlite3` extension.
+The build needs Python 3 and PyYAML. Serving needs PHP 8 with the `sqlite3` extension.
 
 ```bash
 python3 test_dashboard.py                    # unit tests
@@ -26,14 +26,14 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 ### What the build writes and how the page loads
 
-- **The boot block.** `index.html` carries a `<script type="application/json" id="boot">` block (every `</` is written `<\/`) holding the data version `v`, the snapshot facts the page shows (window, counts, source revision, coverage), the county titles, the listed pollutants' counts and the opening view's first page of 30 incidents. The first view therefore makes no `api.php` request. The block is read from the finished database, so a full build and `--page-only` agree.
-- **Versioned files.** `v` is the first 8 hex characters of the data version. The pollutant list is `pollutants-<v>.json` (`[[label, incidents], ...]`, fetched once when the page opens); every older `pollutants-*.json` is removed at build. Each build changes `v`, so these files and every `api.php?v=...` response can be cached for a year.
-- **Display text** (proper-cased names, locations, counties, areas) is computed at build by `display_text.py`, which keeps acronyms such as LNG and TX capitalised. The county list holds titles only ("Van Zandt"); the page sends the title and `api.php` uppercases it to match the stored value. The build fails if a title does not uppercase back to its county, or is not letters and spaces. A small `counties` table holds the titles, so `--page-only` does not scan the incidents.
+- **The boot block.** `index.html` carries a `<script type="application/json" id="boot">` block (every `</` is written `<\/`) holding the version `v`, the snapshot facts the page shows (window, counts, source revision, coverage), the county titles, the listed pollutants' counts and the opening view's first page of 30 incidents. The first view therefore makes no `api.php` request. The block is read from the finished database, so a full build and `--page-only` agree.
+- **Versioned files.** `v` is the first 8 hex characters of sha256 of `<data version>:<sha256 of api.php>`; the builder and `api.php` work it out the same way. The pollutant list is `pollutants-<v>.json` (`[[label, incidents], ...]`, fetched the first time the pollutant search box is focused or typed in); every older `pollutants-*.json` is removed when it is written. `v` changes whenever the data or `api.php` changes (a full build with new data, or `--page-only` after editing `api.php`), so these files and every `api.php?v=...` response can be cached for a year.
+- **Display text** (proper-cased names, locations, counties, areas) is computed at build by `display_text.py`, which keeps acronyms such as LNG and TX capitalised. The county list holds titles only ("Van Zandt"); the page sends the title and `api.php` looks it up in the `counties` table, ignoring letter case. The build fails if a title does not uppercase back to its county, or is not letters and spaces. A small `counties` table holds the titles, so `--page-only` does not scan the incidents.
 - **Pounds** are stored as integer micro-pounds beside the text, so SQL sums and sorts them exactly. Searches use `instr()` on a lowercase `search_text` column, so `%` and `_` are plain characters.
 
 ### Endpoints
 
-`api.php` is read-only and answers GET only. Every request needs `v`; a wrong `v` is a 409 `{"error":"data updated","reload":true}` (the page reloads once), a missing `v` is a 400, and so is any other bad value. A request with no recognised parameter (the retired `?id=`, `?meta=1` and `?pollutants=1` included) is a 400 answered before the database is opened, with `Cache-Control: no-store`. Successful responses carry `Cache-Control: public, max-age=31536000` and a `Server-Timing: db;dur=` header.
+`api.php` is read-only and answers GET only. Every request needs `v`; a wrong `v` is a 409 `{"error":"data updated","reload":true}` (the page reloads once), a missing `v` is a 400, and so is any other bad value. A parameter that is not one of `v`, `start`, `end`, `county`, `facility`, `q`, `pollutant`, `left_out`, `sort`, `order`, `offset`, `limit`, `view` and `format` (the retired `?id=`, `?meta=1` and `?pollutants=1` included) is a 400, as is a missing `v`; both are answered before the database is opened, with `Cache-Control: no-store`. Dates must be real days from 1900 to 2999. A database that is missing or cannot be read is a 503. Successful responses carry `Cache-Control: public, max-age=31536000` and a `Server-Timing: db;dur=` header.
 
 | Request | Returns |
 | --- | --- |
@@ -41,7 +41,7 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 | `api.php?v=V&view=facilities&...&sort=count\|pounds&order=&offset=&limit=` | The same selection grouped by facility (limit up to 10000) as `{facilities: [{rn, name, counties, incidents, pounds, unknown}], total, held}`. |
 | `api.php?v=V&format=csv&...[&view=facilities]` | Every row of the selection as a CSV download, unpaged. |
 
-`start` and `end` default to the data's window, `county` is the exact proper-case name the dropdown shows ("Van Zandt"; any other spelling or casing is a 400), `facility` is an RN, `left_out=1` shows the filings left out of the main list, and `pollutant` is a label from the pollutant list. Everything runs through one function, `selection_sql()`, so the list, the facilities and the CSV always agree.
+`start` and `end` default to the data's window, `county` is a county name as the dropdown shows it ("Van Zandt"), in any letter case; any other spelling is a 400, `facility` is an RN, `left_out=1` shows the filings left out of the main list, and `pollutant` is a label from the pollutant list. Everything runs through one function, `selection_sql()`, so the list, the facilities and the CSV always agree.
 
 `build_dashboard.py`, `dashboard.html` and `api.php` hash to the values in `source-manifest.json`. The builder derives each incident's all-pollutant pounds and chemical list from the contaminant entries, so no separate export file is needed. Each filed amount is rounded to two decimals (half up) once, and totals are exact sums of the rounded amounts; an amount above zero that rounds to 0.00 shows as `<0.01`. As-filed pound quantities and pound emission limits in the saved entries and chemical list are also stored with two decimals, after the checks that compare the exact filed values; other units stay as filed. `source-manifest.json` records under `rounding` how many amounts and totals rounding changed.
 
