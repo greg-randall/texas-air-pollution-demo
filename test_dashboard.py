@@ -186,11 +186,14 @@ def integration(root):
         r = by_id[review["incident_id"]]
         assert r["pollutants"][review["pollutant"]]["pounds"] is None
         assert r["total_pounds"] is not None and r["cause"]
+    assert all(r["facility_title"] and r["location_title"] and r["county_title"] and r["area_title"] for r in first["incidents"])
     assert all(r["source_rows"]["incidents"] and r["source_entries"] is not None for r in first["incidents"])
     if first["window"] == builder.DEFAULT_WINDOW and first["source_revision"] == builder.REVIEWED_REVISION:
         known_snapshot_checks(first)
         assert len(first["reviews"]) == 4
         row = by_id["423364"]
+        assert row["facility_title"] == "Brazos Amine Treater Facility" and row["county_title"] == "Winkler"
+        assert row["area_title"] == "Midland area" and row["location_title"] != row["physical_location"]
         assert row["county"] == "WINKLER" and row["region"] == "REGION 07 - MIDLAND" and row["event_type"] == "AIR STARTUP"
         known = "passed"
     else:

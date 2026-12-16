@@ -19,6 +19,7 @@ import sys
 import zipfile
 
 import fetch_sources
+from display_text import area_name, county_name, proper_case
 
 DEFAULT_WINDOW = {"start": "2023-09-01", "end": "2026-08-31"}
 DETAIL_URL = "https://www2.tceq.texas.gov/oce/eer/index.cfm?fuseaction=main.getDetails&target="
@@ -398,6 +399,9 @@ def prepare(root, window=None):
         elif end[:10] > window["end"]: exclusions.append(f"Projected end after {long_date(window['end'])}")
         incidents.append({**raw, "iso": iso, "end_iso": end, "facility_rn": rn, "region": region,
                           "facility_name": DISPLAY.get(rn, raw["regulated_entity_name"]),
+                          "facility_title": proper_case(DISPLAY.get(rn, raw["regulated_entity_name"])),
+                          "location_title": proper_case(raw["physical_location"] or "No location filed"),
+                          "county_title": county_name(raw["county"]), "area_title": area_name(region),
                           "total_pounds": decimal_text(total), "pollutants": pollutants,
                           "default_eligible": not exclusions, "filing_warnings": exclusions, "initial_stands_as_final": initial_stands,
                           "source_rows": {"incidents": line, "master": [n for n, _ in master[incident_id]]},
