@@ -40,9 +40,11 @@ class BootTests(unittest.TestCase):
         db = sqlite3.connect(path)
         db.executescript(builder.SCHEMA)
         for i, (county, title) in enumerate([("ZAVALA", "Zavala"), ("BEXAR", "Bexar"), ("BEXAR", "Bexar")]):
+            record = {"county_title": title, "incident_id": str(i), "iso": "2024-01-01", "total_pounds": str(i),
+                      "default_eligible": True}
             db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, facility_name, eligible, search_text, lean,"
                        " full, record) VALUES (?, ?, ?, ?, 'A', 1, '', '{}', '{}', ?)",
-                       (i, "2024-01-01", "RN1", county, json.dumps({"county_title": title})))
+                       (i, "2024-01-01", "RN1", county, json.dumps(record)))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
         meta = {"window": {"start": "2003-02-01", "end": "2026-08-31"}, "checks": {"incidents": 3, "default_incidents": 2, "x": 1},
@@ -69,6 +71,39 @@ class BootTests(unittest.TestCase):
         self.assertEqual(boot["meta"]["checks"], {"incidents": 3, "default_incidents": 2})
         self.assertEqual(boot["meta"]["inputs"], {"incidents": {"source_coverage": {"included_in_build": 3}}})
         self.assertEqual(set(boot["meta"]), {"window", "checks", "pollutants", "source_revision", "data_version", "inputs"})
+        # The opening view, read from the finished database's records.
+        self.assertEqual([r["incident_id"] for r in boot["first"]["incidents"]], ["2", "1", "0"])
+        self.assertEqual(boot["first"]["total"], 3)
+
+    def test_first_page_is_the_opening_view(self):
+        def record(n, iso, total, eligible=True):
+            return {"incident_id": str(n), "iso": iso, "total_pounds": total, "default_eligible": eligible}
+        window = {"start": "2003-02-01", "end": "2026-08-31"}
+        self.assertEqual(builder.opening_window(window), {"start": "2023-09-01", "end": "2026-08-31"})
+        # Three years back from a leap day rolls over the way the page's Date.UTC does: 2021-02-29 is March 1, plus one.
+        self.assertEqual(builder.opening_window({"start": "2003-02-01", "end": "2024-02-29"})["start"], "2021-03-02")
+        # Never before the data's first day.
+        self.assertEqual(builder.opening_window({"start": "2024-06-01", "end": "2026-08-31"})["start"], "2024-06-01")
+        rows = [record(1000 + i, f"2025-01-{1 + i % 28:02d}T10:00:00", f"{i}.5") for i in range(35)]
+        rows += [record(1, "2023-08-31T23:59:00", "99999"),       # the day before the opening view
+                 record(2, "2023-09-01T00:00:00", "5000.25"),     # its first minute
+                 record(3, "2026-08-31T23:59:00", "6000"),        # the last minute of its last day
+                 record(4, "2025-05-05T05:00:00", "77777", False),  # left out
+                 record(5, "2025-05-06T05:00:00", None)]           # unknown total: counted, sorted last
+        first = builder.first_page({"incidents": rows}, window)
+        self.assertEqual(set(first), {"incidents", "total", "base", "held", "facility", "suggestions"})
+        self.assertEqual((first["total"], first["base"], first["held"], first["facility"], first["suggestions"]),
+                         (38, 38, 0, None, []))
+        ids = [r["incident_id"] for r in first["incidents"]]
+        self.assertEqual(len(ids), 30)
+        self.assertEqual(ids[:4], ["3", "2", "1034", "1033"])  # largest first; 1 and 4 are not in it
+        self.assertNotIn("5", ids)
+        self.assertTrue(all(r["default_eligible"] for r in first["incidents"]))
+        self.assertEqual([r["weight"] for r in first["incidents"][:3]], ["6000", "5000.25", "34.5"])
+        # Equal amounts: the larger incident ID first, as the API orders them.
+        tie = builder.first_page({"incidents": [record(7, "2025-01-01T00:00:00", "1.0"), record(8, "2025-01-01T00:00:00", "1")]},
+                                 window)
+        self.assertEqual([r["incident_id"] for r in tie["incidents"]], ["8", "7"])
 
     def test_pollutant_file_is_sorted_versioned_and_replaces_older_ones(self):
         payload = {"pollutant_index": [{"label": "Xylene", "incidents": 9}, {"label": "Benzene", "incidents": 7},

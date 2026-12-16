@@ -346,6 +346,16 @@ class ListEndpointTests(unittest.TestCase):
         _, _, _, rows = self.download(view="facilities", start="2023-01-01", end="2023-12-31", facility="RN400000004")
         self.assertEqual(rows[1][4:6], ["0.5", "0.5"])
 
+    def test_first_page_matches_api_response(self):
+        # A window whose opening three years start inside the data (2023-06-21: 106 is before it, 107 and 108 after),
+        # and the fixture's own window, where three years back is before the data and the opening view starts with it.
+        for window, start in (({"start": "2003-02-01", "end": "2026-06-20"}, "2023-06-21"),
+                              (payload()["window"], "2024-01-01")):
+            first = builder.first_page(payload(), window)
+            api = self.listing(start=start, end=window["end"], sort="pounds", order="desc", limit="30")
+            self.assertEqual(first, api, window)
+        self.assertEqual(self.ids(first), ["102", "101", "105", "103"])
+
     def test_bad_input_is_400(self):
         for extra in ({"limit": "abc"}, {"offset": "-1"}, {"limit": "0"}, {"limit": "10001"}):
             self.assertEqual(self.download(**extra)[0], 400, extra)

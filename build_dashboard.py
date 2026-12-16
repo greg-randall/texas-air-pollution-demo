@@ -561,6 +561,31 @@ def json_for_html(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
+FIRST_PAGE_ROWS = 30
+
+
+def opening_window(window):
+    """The dates the page opens on: the data's last three years, end minus three years plus one day, never before its start.
+
+    Computed as the page's Date.UTC(year - 3, month - 1, day + 1) does, so a day that does not exist rolls forward.
+    """
+    year, month, day = map(int, window["end"].split("-"))
+    start = (datetime(year - 3, month, 1) + timedelta(days=day)).strftime("%Y-%m-%d")
+    return {"start": max(start, window["start"]), "end": window["end"]}
+
+
+def first_page(payload, window):
+    """What api.php returns for the page's opening view (opening_window, sort=pounds, order=desc, limit=30): the listed
+    incidents, largest total first (unknown totals last, then the larger incident ID), each with its total as "weight"."""
+    opening = opening_window(window)
+    before = (datetime.strptime(opening["end"], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    rows = [r for r in payload["incidents"] if r["default_eligible"] and opening["start"] <= r["iso"] < before]
+    rows.sort(key=lambda r: (r["total_pounds"] is not None, to_micro(r["total_pounds"]) or 0, int(r["incident_id"])),
+              reverse=True)
+    return {"incidents": [{**r, "weight": r["total_pounds"]} for r in rows[:FIRST_PAGE_ROWS]], "total": len(rows),
+            "base": len(rows), "held": 0, "facility": None, "suggestions": []}
+
+
 def boot_block(db_path, version):
     """What the page needs at load, read from the finished database so a full build and --page-only agree."""
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -571,6 +596,10 @@ def boot_block(db_path, version):
                                         " FROM incidents"):
             titles[county] = title
         listed_counts = dict(db.execute("SELECT label, incidents FROM pollutant_index WHERE listed = 1"))
+        # The opening view's candidates, listed incidents from its first day on (incidents_list serves this); first_page
+        # applies the whole rule itself.
+        recent = [json.loads(record) for (record,) in db.execute(
+            "SELECT record FROM incidents WHERE eligible = 1 AND iso >= ?", (opening_window(meta["window"])["start"],))]
     finally:
         db.close()
     require(meta["data_version"] == version, "The database was built for a different data version")
@@ -582,7 +611,8 @@ def boot_block(db_path, version):
                      "data_version": version,
                      "inputs": {"incidents": {"source_coverage": meta["inputs"]["incidents"]["source_coverage"]}}},
             "counties": counties,
-            "listed_counts": {name: listed_counts[name] for name in meta["pollutants"]}}
+            "listed_counts": {name: listed_counts[name] for name in meta["pollutants"]},
+            "first": first_page({"incidents": recent}, meta["window"])}
 
 
 def write_pollutant_file(output, payload, version):
