@@ -158,6 +158,32 @@ def pounds_text(exact, rounded):
     return BELOW_HUNDREDTH if rounded == 0 and exact > 0 else decimal_text(rounded)
 
 
+def filed_pounds(text):
+    """An as-filed pound quantity as stored and shown: exactly two decimals, half up, "<0.01" for an amount above zero
+    that rounds to 0.00; text that is not a number stays as filed. Used only after every check has read the filed text."""
+    exact = number(text)
+    if exact is None:
+        return text
+    rounded = exact.quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return BELOW_HUNDREDTH if rounded == 0 and exact > 0 else format(rounded, "f")
+
+
+def round_detail(text):
+    """A chemical list with each pound quantity as filed_pounds gives it, read the way detail_entries reads it; every
+    other entry and all spacing stay as they are."""
+    if text is None:
+        return None
+    parts = text.split(";")
+    for index, part in enumerate(parts):
+        if ":" not in part:
+            continue
+        name, quantity_unit = part.rsplit(":", 1)
+        m = re.fullmatch(r"(\s*)(\S+)(\s+)(.*?)(\s*)", quantity_unit)
+        if m and m[4].upper() == "POUNDS":
+            parts[index] = f"{name}:{m[1]}{filed_pounds(m[2])}{m[3]}{m[4]}{m[5]}"
+    return ";".join(parts)
+
+
 def pounds_value(value):
     """An amount's text as a Decimal; "<0.01" is zero, as it sorts and sums."""
     if value is None:
@@ -455,6 +481,15 @@ def prepare(root, window=None):
                                 "matching_version_pounds": measure["matching_version_pounds"],
                                 "delivered_pounds": measure["delivered_pounds"],
                                 "delivered_entries": reported, "tceq_url": raw["tceq_url"]})
+        # Every check above has used the filed text; what is stored and shown has pound amounts to two decimals.
+        for entry in all_entries:
+            if entry["units"].strip().upper() == "POUNDS":
+                entry["est_quantity"] = filed_pounds(entry["est_quantity"])
+            if entry["limit_units"].strip().upper() == "POUNDS":
+                entry["emission_limit"] = filed_pounds(entry["emission_limit"])
+        for listed_entries in delivered.values():  # detail_entries keeps only pound entries
+            for entry in listed_entries:
+                entry["quantity"] = filed_pounds(entry["quantity"])
         end = date(raw["event_end"])
         exclusions = []
         initial_stands = (raw["report_type"] == "INITIAL" and bool(end) and end[:10] <= window["end"]
@@ -469,7 +504,7 @@ def prepare(root, window=None):
                           "facility_title": proper_case(DISPLAY.get(rn, raw["regulated_entity_name"])),
                           "location_title": proper_case(raw["physical_location"] or "No location filed"),
                           "county_title": county_name(raw["county"]), "area_title": area_name(region),
-                          "total_pounds": raw["total_pounds"],
+                          "total_pounds": raw["total_pounds"], "chemicals_detail": round_detail(raw["chemicals_detail"]),
                           "total_under_hundredth": raw["total_pounds"] == BELOW_HUNDREDTH, "pollutants": pollutants,
                           "default_eligible": not exclusions, "filing_warnings": exclusions, "initial_stands_as_final": initial_stands,
                           "source_rows": {"incidents": line, "master": [n for n, _ in master[incident_id]]},

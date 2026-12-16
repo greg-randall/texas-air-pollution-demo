@@ -177,6 +177,18 @@ class RoundingTests(unittest.TestCase):
         self.assertEqual(builder.pound_summary([self.row("Benzene", "0")])[0], "0.0")  # filed as zero: not flagged
         self.assertEqual(builder.pound_summary([self.row("Benzene", "0.0049"), self.row("Toluene", "1")])[0], "1.0")
 
+    def test_as_filed_pound_text_has_exactly_two_decimals(self):
+        for filed, shown in (("741315.0212", "741315.02"), ("0.001", "<0.01"), ("0.00001", "<0.01"), ("0", "0.00"),
+                             ("0.0", "0.00"), ("100", "100.00"), ("0.005", "0.01"), ("1.5", "1.50"), ("", ""),
+                             ("unknown", "unknown")):
+            self.assertEqual(builder.filed_pounds(filed), shown, filed)
+        detail = ("Sulfur dioxide: 741315.0212 POUNDS; CO: 0.001 POUNDS; Opacity: 100.0 % OPACITY; SO2: 7.1234 LBS/HR; "
+                  "Benzene: 0 POUNDS; Toluene: (qty unknown) POUNDS; Odd: name: 2.345 pounds")
+        self.assertEqual(builder.round_detail(detail),
+                         "Sulfur dioxide: 741315.02 POUNDS; CO: <0.01 POUNDS; Opacity: 100.0 % OPACITY; SO2: 7.1234 LBS/HR; "
+                         "Benzene: 0.00 POUNDS; Toluene: (qty unknown) POUNDS; Odd: name: 2.35 pounds")
+        self.assertIsNone(builder.round_detail(None))
+
     def test_chemical_list_decimal_is_rounded_but_the_filed_text_is_kept(self):
         parsed = builder.detail_entries("Benzene: 0.0049 POUNDS; Benzene: 13299.1729 POUNDS")
         self.assertEqual([(x["quantity"], x["decimal"]) for x in parsed["Benzene"]],
@@ -229,15 +241,24 @@ class PrepareTests(unittest.TestCase):
                     "event_type": "EMISSIONS EVENT", "event_start": "01/02/2024 10:00 AM", "event_end": "01/02/2024 11:00 AM",
                     "cause": "A leak"}
         self.write_zip(research / "greg-incidents.zip", "incidents.csv", self.INCIDENTS,
-                       [{**incident, "incident_id": "1"}, {**incident, "incident_id": "2"}])
+                       [{**incident, "incident_id": i} for i in ("1", "2", "3")])
         self.write_zip(research / "greg-master-index.zip", "eer_master_all.csv", self.MASTER,
-                       [{"INCIDENT NO.": i, "RN": "RN100000001", "TCEQ REGION": "REGION 12 - HOUSTON"} for i in ("1", "2")])
-        entries = [("1", "Benzene", "0.0049", "A"), ("1", "H2S", "13299.1729", "A"), ("1", "Propane", "0", "A"),
-                   ("1", "Toluene", "1.005", "A"), ("1", "Toluene", "1.005", "B"), ("2", "Benzene", "0.004", "A")]
+                       [{"INCIDENT NO.": i, "RN": "RN100000001", "TCEQ REGION": "REGION 12 - HOUSTON"} for i in ("1", "2", "3")])
+        pounds = {"units": "POUNDS", "report_type": "FINAL", "report_date": "01/03/2024"}
+        entries = [("1", "Benzene", "0.0049", "A", {"emission_limit": "0.594", "limit_units": "POUNDS"}),
+                   ("1", "H2S", "13299.1729", "A", {"emission_limit": "12.474", "limit_units": "LBS/HR"}),
+                   ("1", "Propane", "0", "A", {}), ("1", "Toluene", "1.005", "A", {}), ("1", "Toluene", "1.005", "B", {}),
+                   ("1", "Sulfur dioxide", "7.1234", "A", {"units": "LBS/HR"}),
+                   ("1", "Opacity", "20.125", "A", {"units": "% OPACITY"}),
+                   ("2", "Benzene", "0.004", "A", {}),
+                   # 3 is a final filing whose chemical list also holds the initial filing's row: the two differ only
+                   # past the second decimal, and the amount is withheld on the exact values.
+                   ("3", "Benzene", "1.004", "A", {}),
+                   ("3", "Benzene", "1.003", "A", {"report_type": "INITIAL", "report_date": "01/02/2024"})]
         self.write_zip(research / "greg-incident-contaminants.zip", "incident_contaminants.csv", self.CONTAMINANTS,
-                       [{"incident_id": i, "report_type": "FINAL", "report_date": "01/03/2024", "ep_name": "Stack " + epn,
-                         "epn": epn, "contaminant": name, "est_quantity": quantity, "units": "POUNDS"}
-                        for i, name, quantity, epn in entries])
+                       [{"incident_id": i, "ep_name": "Stack " + epn, "epn": epn, "contaminant": name,
+                         "est_quantity": quantity, **pounds, **extra}
+                        for i, name, quantity, epn, extra in entries])
         (research / "greg-contaminant-aliases-conservative.yaml").write_text("Propane:\n- PROPANE\n")
         revision = "a" * 40
         lines = [json.dumps({"url": f"https://example.org/x/tceq-air-quality-events/{revision}/{name}", "path": name,
@@ -263,10 +284,27 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual((one["total_pounds"], one["total_under_hundredth"]), ("13301.19", False))
         self.assertEqual((by_id["2"]["total_pounds"], by_id["2"]["total_under_hundredth"]), ("<0.01", True))
         self.assertEqual(by_id["2"]["pollutants"]["Benzene"]["pounds"], "<0.01")
-        self.assertEqual(payload["rounding"], {"incident_totals": 2, "incident_totals_changed": 2,
+        self.assertEqual(payload["rounding"], {"incident_totals": 3, "incident_totals_changed": 3,
                                                "incident_totals_under_hundredth": 1, "measure_amounts": 5,
                                                "measure_amounts_changed": 4, "measure_amounts_under_hundredth": 2})
-        self.assertEqual((checks["incidents"], checks["pollutant_amounts_held"]), (2, 0))
+        self.assertEqual((checks["incidents"], checks["pollutant_amounts_held"]), (3, 1))
+        # As-filed pound text is stored with two decimals once every check has run; other units stay as filed.
+        self.assertEqual([(e["contaminant"], e["est_quantity"], e["units"], e["emission_limit"], e["limit_units"])
+                          for e in one["source_entries"]],
+                         [("Benzene", "<0.01", "POUNDS", "0.59", "POUNDS"), ("H2S", "13299.17", "POUNDS", "12.474", "LBS/HR"),
+                          ("Propane", "0.00", "POUNDS", "", ""), ("Toluene", "1.01", "POUNDS", "", ""),
+                          ("Toluene", "1.01", "POUNDS", "", ""), ("Sulfur dioxide", "7.1234", "LBS/HR", "", ""),
+                          ("Opacity", "20.125", "% OPACITY", "", "")])
+        self.assertEqual(one["chemicals_detail"],
+                         "H2S: 13299.17 POUNDS; Opacity: 20.125 % OPACITY; Sulfur dioxide: 7.1234 LBS/HR; "
+                         "Toluene: 1.01 POUNDS; Toluene: 1.01 POUNDS; Benzene: <0.01 POUNDS; Propane: 0.00 POUNDS")
+        three = by_id["3"]["pollutants"]["Benzene"]
+        self.assertEqual((three["pounds"], three["status"], three["reasons"]),
+                         (None, "review", ["Chemical list combines INITIAL and FINAL filing rows"]))
+        self.assertEqual([e["quantity"] for e in three["delivered_entries"]], ["1.00", "1.00"])
+        self.assertEqual([e["est_quantity"] for e in by_id["3"]["source_entries"]], ["1.00", "1.00"])
+        self.assertEqual(by_id["3"]["chemicals_detail"], "Benzene: 1.00 POUNDS; Benzene: 1.00 POUNDS")
+        self.assertEqual([e["quantity"] for e in payload["reviews"][0]["delivered_entries"]], ["1.00", "1.00"])
 
 
 class PollutantTests(unittest.TestCase):
