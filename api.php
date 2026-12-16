@@ -6,15 +6,16 @@
 //                                           the same selection grouped by facility (see facilities_response)
 //   api.php?v=V&format=csv&...[&view=facilities]
 //                                           every row of the selection as a CSV download (see csv_response)
-// Every request needs v (the page's data version); a request with no recognised parameter is a 400 and loads no data.
+// Every request needs v (the page's version of the data and of this file). A parameter not in PARAMS, or a missing v,
+// is a 400 answered before the database is opened.
 declare(strict_types=1);
 
-function fail(int $status, string $message): never
+function fail(int $status, string $message, array $extra = []): never
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
-    echo json_encode(['error' => $message]);
+    echo json_encode(['error' => $message] + $extra);
     exit;
 }
 
@@ -28,10 +29,11 @@ function param(array $get, string $name): string
     return $value;
 }
 
+/** A real YYYY-MM-DD day in the years 1900 to 2999 (later years would make the next day sort before real dates). */
 function validDay(string $value): bool
 {
     $day = DateTimeImmutable::createFromFormat('!Y-m-d', $value);
-    return $day !== false && $day->format('Y-m-d') === $value;
+    return $day !== false && $day->format('Y-m-d') === $value && $value >= '1900-01-01' && $value <= '2999-12-31';
 }
 
 /**
@@ -50,7 +52,7 @@ function selection_sql(array $get): array
     $start = param($get, 'start') === '' ? $window['start'] : param($get, 'start');
     $end = param($get, 'end') === '' ? $window['end'] : param($get, 'end');
     if (!validDay($start) || !validDay($end) || $start > $end) {
-        fail(400, 'start and end must be YYYY-MM-DD dates with start not after end');
+        fail(400, 'start and end must be YYYY-MM-DD dates from 1900 to 2999 with start not after end');
     }
     // iso holds local timestamps like 2024-01-31T14:05:00, so the end day is a strict upper bound on the next day.
     $before = (new DateTimeImmutable($end))->modify('+1 day')->format('Y-m-d');
@@ -64,14 +66,15 @@ function selection_sql(array $get): array
         $geo[] = 'i.facility_rn = :facility';
         $params[':facility'] = $facility;
     }
-    // The page sends a county's title exactly as the dropdown shows it ("Van Zandt"); the database holds it as filed.
+    // The page sends a county's title as the dropdown shows it ("Van Zandt"); any letter case matches. The database holds
+    // the county as filed, and the title as stored is what is echoed back.
     $county = param($get, 'county');
     $countyTitle = '';
     if ($county !== '') {
         if (!preg_match('/^[A-Za-z ]+$/D', $county)) {
             fail(400, 'county must be letters and spaces');
         }
-        $known = $db->prepare('SELECT county, title FROM counties WHERE title = :title');
+        $known = $db->prepare('SELECT county, title FROM counties WHERE title = :title COLLATE NOCASE');
         $known->bindValue(':title', $county, SQLITE3_TEXT);
         $found = $known->execute()->fetchArray(SQLITE3_NUM);
         if ($found === false) {
@@ -97,7 +100,7 @@ function selection_sql(array $get): array
     }
     if ($leftOut === '1') {
         $rule = 'i.eligible = 0';
-    } elseif (preg_match('/^[1-9][0-9]{0,17}$/', $q)) {
+    } elseif (preg_match('/^[1-9][0-9]{0,17}$/D', $q)) {
         // A search that is exactly an incident ID also shows that incident when it is left out.
         // Written so the index on (eligible, iso, ...) still serves it: "+" keeps SQLite from splitting the OR.
         $rule = 'i.eligible IN (0, 1) AND (+i.eligible = 1 OR i.incident_id = :qid)';
@@ -126,7 +129,7 @@ function selection_sql(array $get): array
         $selection['weight'] = 'm.pounds';
         $selection['micro'] = 'm.micro';
         $selection['under'] = 'm.under_hundredth';
-        $selection['pollutant'] = ['key' => $found[0], 'label' => $label, 'listed' => (bool)$found[1]];
+        $selection['pollutant'] = ['label' => $label];
         if (!$found[1]) {
             // Records carry only the listed five; add this pollutant's measure under its label, as the old page did.
             $selection['params'][':label'] = $label;
@@ -153,19 +156,11 @@ function run(string $sql, array $params): SQLite3Result
     return $statement->execute();
 }
 
-/** 400 without v; 409 when v is not the data version this database holds. */
+/** 409 when v is not the version of this database and this file (a missing v was refused before the database opened). */
 function check_version(array $get): void
 {
-    $v = param($get, 'v');
-    if ($v === '') {
-        fail(400, 'v is required');
-    }
-    if ($v !== substr($GLOBALS['version'], 0, 8)) {
-        http_response_code(409);
-        header('Content-Type: application/json; charset=utf-8');
-        header('Cache-Control: no-store');
-        echo json_encode(['error' => 'data updated', 'reload' => true]);
-        exit;
+    if (param($get, 'v') !== $GLOBALS['v']) {
+        fail(409, 'data updated', ['reload' => true]);
     }
 }
 
@@ -312,7 +307,7 @@ function facilities_response(array $get): never
     [$sort, $order] = sort_order($get, 'facilities');
     $offset = param($get, 'offset') === '' ? '0' : param($get, 'offset');
     $limit = param($get, 'limit') === '' ? '30' : param($get, 'limit');
-    if (!preg_match('/^[0-9]{1,9}$/', $offset) || !preg_match('/^[0-9]{1,5}$/', $limit) || (int)$limit < 1 || (int)$limit > 10000) {
+    if (!preg_match('/^[0-9]{1,9}$/D', $offset) || !preg_match('/^[0-9]{1,5}$/D', $limit) || (int)$limit < 1 || (int)$limit > 10000) {
         fail(400, 'offset must be a whole number and limit 1 to 10000');
     }
     $began = hrtime(true);
@@ -353,14 +348,17 @@ function csv_cell(mixed $value): string
  */
 function csv_response(array $get): never
 {
+    // The full history takes about 40 s locally; php.ini's default 30 s limit would cut the file off after its headers
+    // went out, leaving a short CSV that looks complete.
+    set_time_limit(280);
     $view = param($get, 'view') === 'facilities' ? 'facilities' : 'incidents';
     if (!in_array(param($get, 'view'), ['', 'incidents', 'facilities'], true)) {
         fail(400, 'view must be incidents or facilities');
     }
     [$sort, $order] = sort_order($get, $view);
     // Paging is not applied to a download, but a value that is sent must still be a valid one.
-    if ((param($get, 'offset') !== '' && !preg_match('/^[0-9]{1,9}$/', param($get, 'offset')))
-        || (param($get, 'limit') !== '' && (!preg_match('/^[0-9]{1,5}$/', param($get, 'limit'))
+    if ((param($get, 'offset') !== '' && !preg_match('/^[0-9]{1,9}$/D', param($get, 'offset')))
+        || (param($get, 'limit') !== '' && (!preg_match('/^[0-9]{1,5}$/D', param($get, 'limit'))
             || (int)param($get, 'limit') < 1 || (int)param($get, 'limit') > 10000))) {
         fail(400, 'offset must be a whole number and limit 1 to 10000');
     }
@@ -463,7 +461,7 @@ function list_response(array $get): never
     if (!in_array($sort, ['date', 'pounds'], true) || !in_array($order, ['asc', 'desc'], true)) {
         fail(400, 'sort must be date or pounds and order asc or desc');
     }
-    if (!preg_match('/^[0-9]{1,9}$/', $offset) || !preg_match('/^[0-9]{1,3}$/', $limit)
+    if (!preg_match('/^[0-9]{1,9}$/D', $offset) || !preg_match('/^[0-9]{1,3}$/D', $limit)
         || (int)$limit < 1 || (int)$limit > 200) {
         fail(400, 'offset must be a whole number and limit 1 to 200');
     }
@@ -535,10 +533,7 @@ function list_response(array $get): never
     $ms = (hrtime(true) - $began) / 1e6;
 
     $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
-    header('Content-Type: application/json; charset=utf-8');
-    // The response is fixed for a given v, so browsers and caches may keep it for a year.
-    header('Cache-Control: public, max-age=31536000');
-    header('Server-Timing: db;dur=' . number_format($ms, 1, '.', ''));
+    versioned_headers('application/json; charset=utf-8', $ms);
     if (function_exists('ob_gzhandler')) {
         ob_start('ob_gzhandler');
     }
@@ -550,26 +545,40 @@ function list_response(array $get): never
 if ($_SERVER['REQUEST_METHOD'] !== 'GET' && $_SERVER['REQUEST_METHOD'] !== 'HEAD') {
     fail(405, 'GET only');
 }
-// Every request is a list, facilities or CSV request, chosen by its parameters. One with none of them (including the
-// retired ?id=, ?meta=1 and ?pollutants=1) is a 400, answered before the database is opened.
+// Every request is a list, facilities or CSV request, chosen by its parameters. A parameter outside this list (including
+// the retired ?id=, ?meta=1 and ?pollutants=1) or a missing v is a 400, answered before the database is opened.
 const PARAMS = ['v', 'start', 'end', 'county', 'facility', 'q', 'pollutant', 'left_out', 'sort', 'order', 'offset', 'limit',
                 'view', 'format'];
-if (!array_filter(PARAMS, fn($name) => isset($_GET[$name]))) {
+if (array_diff(array_map('strval', array_keys($_GET)), PARAMS)) {
+    fail(400, 'unknown parameter; the parameters are ' . implode(', ', PARAMS));
+}
+if (param($_GET, 'v') === '') {
     fail(400, 'v is required');
 }
 $path = __DIR__ . '/incidents.db';
 if (!is_file($path)) {
     fail(503, 'incidents.db is missing; run build_dashboard.py');
 }
-$db = new SQLite3($path, SQLITE3_OPEN_READONLY);
-$db->enableExceptions(true);
-
-$meta = [];
-$result = $db->query('SELECT key, value FROM meta');
-while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
-    $meta[$row['key']] = $row['value'];
+// A database that cannot be opened or has no usable meta is a 503 that names neither the path nor the SQL.
+try {
+    $db = new SQLite3($path, SQLITE3_OPEN_READONLY);
+    $db->enableExceptions(true);
+    $meta = [];
+    $result = $db->query('SELECT key, value FROM meta');
+    while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
+        $meta[$row['key']] = $row['value'];
+    }
+    $version = json_decode($meta['data_version'] ?? 'null', true);
+    $window = json_decode($meta['window'] ?? 'null', true);
+    if (!is_string($version) || !is_array($window) || !is_string($window['start'] ?? null) || !is_string($window['end'] ?? null)
+        || !isset($meta['source_revision'])) {
+        throw new RuntimeException('incomplete meta');
+    }
+} catch (Throwable) {
+    fail(503, 'the database cannot be read; run build_dashboard.py');
 }
-$version = json_decode($meta['data_version'], true);
-$window = json_decode($meta['window'], true);
+// The page's v, worked out as build_dashboard.py's short_version() does: it covers this file too, so a changed api.php
+// gets a new v and no browser keeps a year-cached response in an older format.
+$v = substr(hash('sha256', $version . ':' . hash_file('sha256', __FILE__)), 0, 8);
 
 list_response($_GET);

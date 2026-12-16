@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -17,7 +18,7 @@ import build_dashboard as builder
 
 HERE = Path(__file__).resolve().parent
 VERSION = "ab12cd34" + "0" * 56
-V = "ab12cd34"
+V = builder.short_version(VERSION, builder.sha(HERE / "api.php"))  # the page's v: the data version and api.php together
 
 
 def record(n, rn, name, county, iso, eligible, total, benzene=None, **extra):
@@ -206,10 +207,17 @@ class ListEndpointTests(unittest.TestCase):
         self.assertEqual(self.request(start="2024-01-01", end="2024-01-31")[0], 400)
         self.assertEqual(self.request(pollutant="toluene")[0], 400)
 
-    def test_county_is_sent_as_its_title_and_matched_in_capitals(self):
+    def test_county_matches_its_title_in_any_letter_case(self):
         self.assertEqual(self.listing(county="Zavala")["total"], 1)
         self.assertEqual(self.listing(county="Zavala")["base"], 1)
-        for refused in ("zavala", "zAvAlA", "ZAVALA", "Záv", "Zavala1", "Zav ala"):
+        same = self.listing(county="Zavala")
+        for casing in ("zavala", "zAvAlA", "ZAVALA"):
+            self.assertEqual(self.listing(county=casing), same, casing)
+            self.assertEqual(self.facilities(county=casing)["total"], 1, casing)
+            _, _, _, rows = self.download(county=casing)
+            self.assertEqual([r[6] for r in rows[1:]], ["103"], casing)
+            self.assertIn('"county":"Zavala"', rows[1][18], casing)  # the canonical title, whatever was sent
+        for refused in ("Záv", "Zavala1", "Zav ala", "Nowhere"):
             self.assertEqual(self.request(v=V, county=refused)[0], 400, refused)
             self.assertEqual(self.request(v=V, county=refused, view="facilities")[0], 400, refused)
             self.assertEqual(self.request(v=V, county=refused, format="csv")[0], 400, refused)
@@ -406,6 +414,54 @@ class ListEndpointTests(unittest.TestCase):
             api = self.listing(start=start, end=window["end"], sort="pounds", order="desc", limit="30")
             self.assertEqual(first, api, window)
         self.assertEqual(self.ids(first), ["102", "101", "105", "103"])
+
+    def test_v_changes_when_api_php_changes(self):
+        self.assertEqual(self.request(v=V)[0], 200)
+        served = Path(self.temp.name) / "api.php"
+        served.write_text(served.read_text(encoding="utf-8") + "// a later edit\n", encoding="utf-8")
+        new = builder.short_version(VERSION, builder.sha(served))
+        self.assertNotEqual(new, V)
+        status, headers, body = self.request(v=V)
+        self.assertEqual((status, body), (409, {"error": "data updated", "reload": True}))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(self.request(v=new)[0], 200)
+
+    def test_unknown_parameters_are_400(self):
+        for extra in ({}, {"view": "facilities"}, {"format": "csv"}):
+            for unknown in ({"id": "101"}, {"meta": "1"}, {"Sort": "date"}, {"x.y": "1"}):
+                status, headers, body = self.request(v=V, **extra, **unknown)
+                self.assertEqual((status, list(body)), (400, ["error"]), (extra, unknown))
+                self.assertEqual(headers["Cache-Control"], "no-store", (extra, unknown))
+
+    def test_trailing_newline_in_paging_is_400(self):
+        for extra in ({}, {"view": "facilities"}, {"format": "csv"}):
+            for bad in ({"limit": "30\n"}, {"offset": "1\n"}):
+                self.assertEqual(self.request(v=V, **extra, **bad)[0], 400, (extra, bad))
+
+    def test_dates_outside_1900_to_2999_are_400(self):
+        for extra in ({}, {"view": "facilities"}, {"format": "csv"}):
+            for bad in ({"end": "9999-12-31"}, {"end": "3000-01-01"}, {"start": "1899-12-31"}, {"start": "0001-01-01"}):
+                self.assertEqual(self.request(v=V, **extra, **bad)[0], 400, (extra, bad))
+        self.assertEqual(self.listing(start="1900-01-01", end="2999-12-31")["total"], 9)
+
+    def test_unreadable_database_is_503_without_details(self):
+        db = Path(self.temp.name) / "incidents.db"
+        broken = {"no meta table": "DROP TABLE meta", "no data_version": "DELETE FROM meta WHERE key = 'data_version'",
+                  "no window": "DELETE FROM meta WHERE key = 'window'"}
+        original = db.read_bytes()
+        for name, sql in broken.items():
+            db.write_bytes(original)
+            with sqlite3.connect(db) as con:
+                con.execute(sql)
+            con.close()
+            status, headers, body = self.request(v=V)
+            self.assertEqual(status, 503, (name, body))
+            self.assertEqual(headers["Cache-Control"], "no-store", name)
+            self.assertNotRegex(body["error"], r"/|SELECT|meta|sqlite", name)
+        db.write_bytes(b"not a database" * 100)
+        status, _, body = self.request(v=V)
+        self.assertEqual(status, 503, body)
+        self.assertNotRegex(body["error"], r"/|SELECT|meta|sqlite")
 
     def test_bad_input_is_400(self):
         for extra in ({"limit": "abc"}, {"offset": "-1"}, {"limit": "0"}, {"limit": "10001"}):

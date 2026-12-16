@@ -545,6 +545,9 @@ def validate(payload):
     for r in rows:
         total = pounds_value(r["total_pounds"])
         require(bool(r["facility_rn"]) and bool(r["region"]) and bool(r["county"]), f"{r['incident_id']}: missing place")
+        # The page writes the RN into HTML and api.php accepts only this form, so anything else stops the build.
+        require(re.fullmatch(r"RN[0-9]{9}", r["facility_rn"]) is not None,
+                f"{r['incident_id']}: facility RN {r['facility_rn']!r} is not an RN and nine digits")
         for name, m in r["pollutants"].items():
             held += m["status"] == "review"
             require((m["status"] == "review") == bool(m["reasons"]), f"{r['incident_id']} {name}: status and reasons disagree")
@@ -617,8 +620,8 @@ def search_text(record):
 
 
 def county_titles(counties):
-    """[(county as filed, title)] in title order. The page sends the title and api.php uppercases it, so every title must
-    be letters and spaces that uppercase back to the stored county; anything else fails the build."""
+    """[(county as filed, title)] in title order. The page sends the title and api.php looks it up ignoring letter case,
+    so every title must be letters and spaces that uppercase back to the stored county; anything else fails the build."""
     rows = []
     for county in sorted(set(counties)):
         title = county_name(county)
@@ -629,9 +632,19 @@ def county_titles(counties):
 
 
 def write_db(path, payload, version, checks):
-    """Write the SQLite file beside its final name and swap it in, so a failed build leaves the old one."""
+    """Write the SQLite file beside its final name and swap it in, so a failed build leaves the old one and no
+    half-written file."""
     temp = path.with_name(path.name + ".pending")
     temp.unlink(missing_ok=True)
+    try:
+        _write_db(temp, payload, version, checks)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _write_db(temp, payload, version, checks):
     db = sqlite3.connect(temp)
     try:
         db.executescript(SCHEMA)
@@ -656,12 +669,13 @@ def write_db(path, payload, version, checks):
         db.commit()
     finally:
         db.close()
-    os.replace(temp, path)
 
 
-def short_version(version):
-    """The first 8 hex characters of the data version: the name of the pollutant file and the v= parameter."""
-    return version[:8]
+def short_version(data_version, api_sha256):
+    """v, the name of the pollutant file and the v= parameter: the first 8 hex characters of
+    sha256("<data version>:<sha256 of api.php>"). api.php works out the same from its meta and its own file, so v changes
+    when the data or api.php changes, and a response cached for a year under one v is never stale."""
+    return hashlib.sha256(f"{data_version}:{api_sha256}".encode()).hexdigest()[:8]
 
 
 def json_for_html(obj):
@@ -694,7 +708,7 @@ def first_page(payload, window):
             "base": len(rows), "held": 0, "facility": None, "suggestions": []}
 
 
-def boot_block(db_path, version):
+def boot_block(db_path, version, v):
     """What the page needs at load, read from the finished database so a full build and --page-only agree."""
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -708,21 +722,28 @@ def boot_block(db_path, version):
     finally:
         db.close()
     require(meta["data_version"] == version, "The database was built for a different data version")
-    return {"v": short_version(version),
+    coverage = meta["inputs"]["incidents"]["source_coverage"]
+    return {"v": v,
             "meta": {"window": meta["window"],
                      "checks": {k: meta["checks"][k] for k in ("incidents", "default_incidents")},
                      "pollutants": meta["pollutants"], "source_revision": meta["source_revision"],
-                     "data_version": version,
-                     "inputs": {"incidents": {"source_coverage": meta["inputs"]["incidents"]["source_coverage"]}}},
+                     "inputs": {"incidents": {"source_coverage": {k: coverage[k]
+                                                                  for k in ("incidents_in_file", "included_in_build")}}}},
             "counties": counties,
             "listed_counts": {name: listed_counts[name] for name in meta["pollutants"]},
             "first": first_page({"incidents": recent}, meta["window"])}
 
 
-def write_pollutant_file(output, payload, version):
-    """pollutants-<v>.json: [[label, incidents], ...]; every older pollutants-*.json in output is removed."""
-    path = output / f"pollutants-{short_version(version)}.json"
-    rows = sorted(([e["label"], e["incidents"]] for e in payload["pollutant_index"]), key=lambda x: (-x[1], x[0]))
+def write_pollutant_file(output, db_path, v):
+    """pollutants-<v>.json: [[label, incidents], ...], read from the finished database so a full build and --page-only
+    agree; every older pollutants-*.json in output is removed."""
+    path = output / f"pollutants-{v}.json"
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = sorted(([label, n] for label, n in db.execute("SELECT label, incidents FROM pollutant_index")),
+                      key=lambda x: (-x[1], x[0]))
+    finally:
+        db.close()
     atomic_write(path, json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode())
     for old in output.glob("pollutants-*.json"):
         if old != path:
@@ -734,7 +755,7 @@ BOOT_PLACEHOLDER = '<script type="application/json" id="boot">null</script>'
 
 
 def stamp_page(template, destination, boot):
-    page = template.read_text()
+    page = template.read_text(encoding="utf-8")
     require(page.count(BOOT_PLACEHOLDER) == 1, "dashboard.html must hold the boot placeholder once")
     atomic_write(destination, page.replace(
         BOOT_PLACEHOLDER, '<script type="application/json" id="boot">' + json_for_html(boot) + "</script>").encode())
@@ -759,8 +780,9 @@ def build(root, output, window=None):
     require(template.is_file() and api.is_file(), "dashboard.html and api.php must sit beside build_dashboard.py")
     output.mkdir(parents=True, exist_ok=True)
     write_db(output / "incidents.db", payload, version, checks)
-    boot = boot_block(output / "incidents.db", version)
-    write_pollutant_file(output, payload, version)
+    v = short_version(version, sha(api))
+    boot = boot_block(output / "incidents.db", version, v)
+    write_pollutant_file(output, output / "incidents.db", v)
     manifest = {"consumer": CONSUMER, "data_version": version, "source_revision": payload["source_revision"],
                 "built_at": datetime.now(timezone.utc).isoformat(), "command": "python3 build_dashboard.py",
                 "invocation": sys.argv, "window": window, "inputs": payload["inputs"], "checks": checks,
@@ -806,8 +828,11 @@ def refresh_page(output):
     template, api = here / "dashboard.html", here / "api.php"
     manifest_path = output / "source-manifest.json"
     require(manifest_path.is_file() and (output / "incidents.db").is_file(), "No build to refresh; run a full build first")
-    manifest = json.loads(manifest_path.read_text())
-    stamp_page(template, output / "index.html", boot_block(output / "incidents.db", manifest["data_version"]))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # v covers api.php too, so a changed api.php gets a new v: the page, the pollutant file and api.php move together.
+    v = short_version(manifest["data_version"], sha(api))
+    write_pollutant_file(output, output / "incidents.db", v)
+    stamp_page(template, output / "index.html", boot_block(output / "incidents.db", manifest["data_version"], v))
     shutil.copyfile(api, output / "api.php")
     manifest.update({"template_sha256": sha(template), "api_sha256": sha(api),
                      "page_refreshed_at": datetime.now(timezone.utc).isoformat()})

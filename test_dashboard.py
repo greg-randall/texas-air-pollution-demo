@@ -1,6 +1,7 @@
 """Regression checks; no network, browser or model calls."""
 from collections import Counter
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -48,16 +49,21 @@ class BootTests(unittest.TestCase):
         db.executemany("INSERT INTO counties VALUES (?, ?)", [("ZAVALA", "Zavala"), ("BEXAR", "Bexar")])
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
+        coverage = {"included_in_build": 3, "incidents_in_file": 4, "earliest_start": "2003-02-01", "latest_start": "2026-08-31"}
         meta = {"window": {"start": "2003-02-01", "end": "2026-08-31"}, "checks": {"incidents": 3, "default_incidents": 2, "x": 1},
                 "pollutants": ["Benzene"], "source_revision": "rev", "data_version": self.VERSION,
-                "inputs": {"incidents": {"source_coverage": {"included_in_build": 3}, "other": 1}}, "reviews": []}
+                "inputs": {"incidents": {"source_coverage": coverage, "other": 1}}, "reviews": []}
         db.executemany("INSERT INTO meta VALUES (?, ?)", [(k, json.dumps(v)) for k, v in meta.items()])
         db.commit()
         db.close()
         return path
 
     def test_short_version_and_json_for_html(self):
-        self.assertEqual(builder.short_version(self.VERSION), "ab12cd34")
+        api = "f" * 64
+        expected = hashlib.sha256((self.VERSION + ":" + api).encode()).hexdigest()[:8]
+        self.assertEqual(builder.short_version(self.VERSION, api), expected)
+        self.assertNotEqual(builder.short_version(self.VERSION, "e" * 64), expected)  # api.php changed
+        self.assertNotEqual(builder.short_version("cd" + self.VERSION[2:], api), expected)  # the data changed
         text = builder.json_for_html({"a": "x</script><b>"})
         self.assertNotIn("</", text)
         self.assertIn("<\\/script>", text)
@@ -65,13 +71,14 @@ class BootTests(unittest.TestCase):
 
     def test_boot_block_holds_only_what_the_page_reads(self):
         with tempfile.TemporaryDirectory() as temp:
-            boot = builder.boot_block(self.make_db(Path(temp)), self.VERSION)
-        self.assertEqual(boot["v"], "ab12cd34")
+            boot = builder.boot_block(self.make_db(Path(temp)), self.VERSION, "1234abcd")
+        self.assertEqual(boot["v"], "1234abcd")
         self.assertEqual(boot["counties"], ["Bexar", "Zavala"])
         self.assertEqual(boot["listed_counts"], {"Benzene": 7})
         self.assertEqual(boot["meta"]["checks"], {"incidents": 3, "default_incidents": 2})
-        self.assertEqual(boot["meta"]["inputs"], {"incidents": {"source_coverage": {"included_in_build": 3}}})
-        self.assertEqual(set(boot["meta"]), {"window", "checks", "pollutants", "source_revision", "data_version", "inputs"})
+        coverage = {"incidents_in_file": 4, "included_in_build": 3}
+        self.assertEqual(boot["meta"]["inputs"], {"incidents": {"source_coverage": coverage}})
+        self.assertEqual(set(boot["meta"]), {"window", "checks", "pollutants", "source_revision", "inputs"})
         # The opening view, read from the finished database's records.
         self.assertEqual([r["incident_id"] for r in boot["first"]["incidents"]], ["2", "1", "0"])
         self.assertEqual(boot["first"]["total"], 3)
@@ -107,15 +114,38 @@ class BootTests(unittest.TestCase):
         self.assertEqual([r["incident_id"] for r in tie["incidents"]], ["8", "7"])
 
     def test_pollutant_file_is_sorted_versioned_and_replaces_older_ones(self):
-        payload = {"pollutant_index": [{"label": "Xylene", "incidents": 9}, {"label": "Benzene", "incidents": 7},
-                                       {"label": "Toluene", "incidents": 9}]}
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             (out / "pollutants-deadbeef.json").write_text("[]")
-            path = builder.write_pollutant_file(out, payload, self.VERSION)
-            self.assertEqual(path.name, "pollutants-ab12cd34.json")
+            path = builder.write_pollutant_file(out, self.make_db(out), "1234abcd")
+            self.assertEqual(path.name, "pollutants-1234abcd.json")
             self.assertEqual(json.loads(path.read_text()), [["Toluene", 9], ["Xylene", 9], ["Benzene", 7]])
-            self.assertEqual([p.name for p in out.glob("pollutants-*.json")], ["pollutants-ab12cd34.json"])
+            self.assertEqual([p.name for p in out.glob("pollutants-*.json")], ["pollutants-1234abcd.json"])
+
+    def test_page_only_refresh_gives_the_page_and_pollutant_file_the_v_api_php_computes(self):
+        here = Path(builder.__file__).resolve().parent
+        v = builder.short_version(self.VERSION, builder.sha(here / "api.php"))
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            self.make_db(out)
+            (out / "source-manifest.json").write_text(json.dumps({"data_version": self.VERSION}))
+            (out / "pollutants-ab12cd34.json").write_text("[]")  # named for an older v
+            with patch("builtins.print"):
+                builder.refresh_page(out)
+            page = (out / "index.html").read_text(encoding="utf-8")
+            boot = json.loads(page.split('<script type="application/json" id="boot">')[1].split("</script>")[0])
+            self.assertEqual(boot["v"], v)
+            self.assertEqual([p.name for p in out.glob("pollutants-*.json")], [f"pollutants-{v}.json"])
+            self.assertEqual((out / "api.php").read_bytes(), (here / "api.php").read_bytes())
+
+    def test_a_facility_rn_that_is_not_rn_and_nine_digits_fails_the_build(self):
+        def payload(rn):
+            return {"reviews": [], "incidents": [{"incident_id": "1", "facility_rn": rn, "region": "R", "county": "BEXAR",
+                                                  "total_pounds": "1", "pollutants": {}, "default_eligible": True}]}
+        self.assertEqual(builder.validate(payload("RN100000001"))["facilities"], 1)
+        for bad in ("RN1", "RN1000000010", "rn100000001", "RN10000000A", "RN100000001\n", " RN100000001"):
+            with self.assertRaisesRegex(ValueError, "not an RN", msg=bad):
+                builder.validate(payload(bad))
 
 
 class ExportColumnTests(unittest.TestCase):
@@ -431,6 +461,18 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(flagged, [(1, 10250000, 0), (2, None, 0), (3, 0, 1)])
         self.assertEqual(benzene_tiny, (0, 1))
         self.assertTrue({"measures_pollutant_micro", "incidents_county", "incidents_rn"} <= indexes)
+
+    def test_a_failed_database_write_leaves_no_pending_file(self):
+        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN100000001", "county": "BEXAR",
+                  "facility_name": "A", "regulated_entity_name": "A", "owner_name": "A", "total_pounds": "1.234",
+                  "default_eligible": True, "pollutants": {}}
+        payload = {"window": builder.DEFAULT_WINDOW, "source_revision": "r", "inputs": {}, "incidents": [record],
+                   "reviews": [], "row_reference": "x", "pollutants": [], "measures": [], "pollutant_index": []}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "incidents.db"
+            with self.assertRaisesRegex(ValueError, "more than 2 decimals"):
+                builder.write_db(path, payload, "v1", {"result": "passed"})
+            self.assertEqual(list(Path(temp).iterdir()), [])
 
     def test_retired_columns_indexes_and_meta_keys_are_gone(self):
         record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x", "county": "DEWITT",
