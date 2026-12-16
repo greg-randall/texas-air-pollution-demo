@@ -1,4 +1,8 @@
 build/
 __pycache__/
 research/mail/
+*.md
+!README.md
+docs/
 scratch/
+research/
