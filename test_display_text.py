@@ -20,6 +20,17 @@ class ProperCaseTests(unittest.TestCase):
         self.assertEqual(proper_case("42ND & SLATER WEST ODESSA"), "42nd & Slater West Odessa")
         self.assertEqual(proper_case("REEVES COUNTY PIPELINE SEGMENT(S)"), "Reeves County Pipeline Segment(s)")
 
+    def test_acronyms_in_facility_names_stay_capitalised(self):
+        self.assertEqual(proper_case("FREEPORT LNG LIQUEFACTION PLANT"), "Freeport LNG Liquefaction Plant")
+        self.assertEqual(proper_case("HULL LPG TERMINAL"), "Hull LPG Terminal")
+        self.assertEqual(proper_case("MONT BELVIEU NGL FRACTIONATION AND STORAGE COMPLEX"),
+                         "Mont Belvieu NGL Fractionation and Storage Complex")
+        self.assertEqual(proper_case("SASOL CHEMICALS USA GREENS BAYOU PLANT"), "Sasol Chemicals USA Greens Bayou Plant")
+        self.assertEqual(proper_case("BP AMERICA SLAUGHTER ESTATE UNIT BATTERY"), "BP America Slaughter Estate Unit Battery")
+        self.assertEqual(proper_case("DCP MIDSTREAM SHERHAN PLANT"), "DCP Midstream Sherhan Plant")
+        self.assertEqual(proper_case("LOST CREEK WWTP"), "Lost Creek WWTP")
+        self.assertEqual(proper_case("XTO ENERGY TANK BATTERY 198"), "XTO Energy Tank Battery 198")
+
 
 class CountyAndAreaTests(unittest.TestCase):
     def test_county_name(self):

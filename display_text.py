@@ -5,7 +5,9 @@ A line-for-line port of the helpers the page used to run in JavaScript, so the b
 import re
 
 KEEP_UPPER = {"N", "S", "E", "W", "NE", "NW", "SE", "SW", "NNE", "NNW", "SSE", "SSW", "ENE", "ESE", "WNW", "WSW",
-              "L", "R", "TX", "US", "IH", "FM", "SH", "CR", "RR", "RM", "LP", "SL", "TCEQ", "II", "III", "IV", "LLC"}
+              "L", "R", "TX", "US", "IH", "FM", "SH", "CR", "RR", "RM", "LP", "SL", "TCEQ", "II", "III", "IV", "LLC",
+              # acronyms found in the filed facility names (LNG, LPG and NGL are fuels; the rest are company or plant names)
+              "LNG", "LPG", "NGL", "USA", "BP", "BASF", "DCP", "XTO", "HEB", "AEP", "TXU", "WWTP"}
 MINOR_WORDS = {"a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "then", "to", "with"}
 
 WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9.'-]*")
