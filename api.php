@@ -59,15 +59,29 @@ function selection_sql(array $get): array
     $geo = ['i.iso >= :start', 'i.iso < :before'];
     $facility = param($get, 'facility');
     if ($facility !== '') {
+        if (!preg_match('/^RN[0-9]{9}$/D', $facility)) {
+            fail(400, 'facility must be an RN like RN100000001');
+        }
         $geo[] = 'i.facility_rn = :facility';
         $params[':facility'] = $facility;
     }
     $county = param($get, 'county');
     if ($county !== '') {
+        if (!preg_match('/^[A-Za-z ]+$/D', $county)) {
+            fail(400, 'county must be letters and spaces');
+        }
+        $known = $db->prepare('SELECT 1 FROM incidents WHERE county = :county LIMIT 1');
+        $known->bindValue(':county', $county, SQLITE3_TEXT);
+        if ($known->execute()->fetchArray() === false) {
+            fail(400, 'county is not a county in the data');
+        }
         $geo[] = 'i.county = :county';
         $params[':county'] = $county;
     }
     // The page trims and lowercases the search; search_text is lowercase. instr, unlike LIKE, has no wildcards.
+    if (!mb_check_encoding(param($get, 'q'), 'UTF-8')) {
+        fail(400, 'q must be valid UTF-8');
+    }
     $q = mb_strtolower(preg_replace('/^[\s\p{Z}\x{FEFF}]+|[\s\p{Z}\x{FEFF}]+$/u', '', param($get, 'q')) ?? '', 'UTF-8');
     if ($q !== '') {
         // "search_text IS NOT NULL" is always true; it lets SQLite use the partial index that holds search_text.
@@ -170,7 +184,7 @@ function micro_text(?int $micro, int $scale): ?string
 /** SQL: how many decimals an amount in micro-pounds needs, at least one (every stored amount text has a decimal point). */
 function micro_scale(string $micro): string
 {
-    return "CASE WHEN $micro % 100000 = 0 THEN 1 WHEN $micro % 10000 = 0 THEN 2 WHEN $micro % 1000 = 0 THEN 3"
+    return "CASE WHEN $micro IS NULL THEN NULL WHEN $micro % 100000 = 0 THEN 1 WHEN $micro % 10000 = 0 THEN 2 WHEN $micro % 1000 = 0 THEN 3"
         . " WHEN $micro % 100 = 0 THEN 4 WHEN $micro % 10 = 0 THEN 5 ELSE 6 END";
 }
 
@@ -331,6 +345,12 @@ function csv_response(array $get): never
         fail(400, 'view must be incidents or facilities');
     }
     [$sort, $order] = sort_order($get, $view);
+    // Paging is not applied to a download, but a value that is sent must still be a valid one.
+    if ((param($get, 'offset') !== '' && !preg_match('/^[0-9]{1,9}$/', param($get, 'offset')))
+        || (param($get, 'limit') !== '' && (!preg_match('/^[0-9]{1,5}$/', param($get, 'limit'))
+            || (int)param($get, 'limit') < 1 || (int)param($get, 'limit') > 10000))) {
+        fail(400, 'offset must be a whole number and limit 1 to 10000');
+    }
     $began = hrtime(true);
     $s = selection_sql($get);
     $label = $s['pollutant']['label'] ?? '';
@@ -343,7 +363,7 @@ function csv_response(array $get): never
     }
     $meta[] = json_encode(['county' => param($get, 'county'), 'facility_rn' => param($get, 'facility'),
         'left_out' => param($get, 'left_out') === '1', 'pollutant' => $label, 'order' => old_order($view, $sort, $order),
-        'search' => param($get, 'q'), 'view' => $view], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS);
+        'search' => param($get, 'q'), 'view' => $view], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR);
     $meta[] = json_decode($GLOBALS['meta']['source_revision'], true);
     $meta[] = $GLOBALS['version'];
 

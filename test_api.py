@@ -47,6 +47,9 @@ INCIDENTS = [
     record(106, "RN300000003", "=SUM(A1)", "KARNES", "2023-06-05T10:00:00", True, "1.50", None, owner_name="-cmd",
            cause="+cause", region="-12", event_type="@x", event_start="\tTab", event_end='say "hi"',
            source_rows={"incidents": 7, "master": [3, 4]}, filing_warnings=["a", "b"]),
+    # One facility with a known and an unknown total, in the 2023 window.
+    record(107, "RN400000004", "Mixed Works", "KARNES", "2023-07-01T10:00:00", True, "0.5"),
+    record(108, "RN400000004", "Mixed Works", "KARNES", "2023-07-02T10:00:00", True, None),
 ]
 
 
@@ -212,7 +215,7 @@ class ListEndpointTests(unittest.TestCase):
         self.assertEqual(body["facility"], {"rn": BETA, "facility_title": "Beta 100% Works_Co",
                                             "county_title": "Zavala", "area_title": "Area Z"})
         self.assertEqual(self.ids(body), ["104"])
-        self.assertIsNone(self.listing(facility="RN999")["facility"])
+        self.assertIsNone(self.listing(facility="RN999999999")["facility"])
 
     def facilities(self, **params):
         status, _, body = self.request(v=V, view="facilities", **params)
@@ -335,6 +338,30 @@ class ListEndpointTests(unittest.TestCase):
                          'attachment; filename="Texas-statewide-facilities-Carbon-monoxide.csv"')
         self.assertEqual(self.download(v="deadbeef")[0], 409)
         self.assertEqual(self.download(v="")[0], 400)
+
+    def test_mixed_known_and_unknown_totals_keep_their_decimals(self):
+        body = self.facilities(start="2023-01-01", end="2023-12-31", facility="RN400000004")
+        self.assertEqual(body["facilities"][0]["pounds"], "0.5")
+        self.assertEqual((body["facilities"][0]["incidents"], body["facilities"][0]["unknown"]), (2, 1))
+        _, _, _, rows = self.download(view="facilities", start="2023-01-01", end="2023-12-31", facility="RN400000004")
+        self.assertEqual(rows[1][4:6], ["0.5", "0.5"])
+
+    def test_bad_input_is_400(self):
+        for extra in ({"limit": "abc"}, {"offset": "-1"}, {"limit": "0"}, {"limit": "10001"}):
+            self.assertEqual(self.download(**extra)[0], 400, extra)
+        self.assertEqual(self.download(limit="5", offset="2")[0], 200)
+        for bad in ({"q": "\xff"}, {"county": "Nowhere"}, {"county": "Harris1"}, {"county": "BEX%AR"}, {"facility": "bad"},
+                    {"facility": "RN12345678"}, {"facility": "RN1234567890"}):
+            url = "http://127.0.0.1:%d/api.php?v=%s&%s" % (self.port, V, urllib.parse.urlencode(bad, encoding="latin-1"))
+            for extra in ("", "&view=facilities", "&format=csv"):
+                with self.assertRaises(urllib.error.HTTPError, msg=(bad, extra)) as caught:
+                    urllib.request.urlopen(url + extra, timeout=10)
+                self.assertEqual(caught.exception.code, 400, (bad, extra))
+                caught.exception.close()
+        self.assertEqual(self.listing(county="BEXAR")["total"], 3)
+        self.assertEqual(self.listing(facility="RN999999999"), {"incidents": [], "total": 0, "base": 0, "held": 0,
+                                                                "facility": None, "suggestions": []})
+        self.assertEqual(self.facilities(facility="RN999999999"), {"facilities": [], "total": 0, "held": 0})
 
 
 if __name__ == "__main__":
