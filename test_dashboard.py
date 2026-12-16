@@ -42,9 +42,10 @@ class BootTests(unittest.TestCase):
         for i, (county, title) in enumerate([("ZAVALA", "Zavala"), ("BEXAR", "Bexar"), ("BEXAR", "Bexar")]):
             record = {"county_title": title, "incident_id": str(i), "iso": "2024-01-01", "total_pounds": str(i),
                       "default_eligible": True}
-            db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, facility_name, eligible, search_text, lean,"
-                       " full, record) VALUES (?, ?, ?, ?, 'A', 1, '', '{}', '{}', ?)",
+            db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, facility_name, eligible, search_text,"
+                       " record) VALUES (?, ?, ?, ?, 'A', 1, '', ?)",
                        (i, "2024-01-01", "RN1", county, json.dumps(record)))
+        db.executemany("INSERT INTO counties VALUES (?, ?)", [("ZAVALA", "Zavala"), ("BEXAR", "Bexar")])
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
         meta = {"window": {"start": "2003-02-01", "end": "2026-08-31"}, "checks": {"incidents": 3, "default_incidents": 2, "x": 1},
@@ -66,7 +67,7 @@ class BootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             boot = builder.boot_block(self.make_db(Path(temp)), self.VERSION)
         self.assertEqual(boot["v"], "ab12cd34")
-        self.assertEqual(boot["counties"], [{"value": "BEXAR", "title": "Bexar"}, {"value": "ZAVALA", "title": "Zavala"}])
+        self.assertEqual(boot["counties"], ["Bexar", "Zavala"])
         self.assertEqual(boot["listed_counts"], {"Benzene": 7})
         self.assertEqual(boot["meta"]["checks"], {"incidents": 3, "default_incidents": 2})
         self.assertEqual(boot["meta"]["inputs"], {"incidents": {"source_coverage": {"included_in_build": 3}}})
@@ -394,7 +395,7 @@ class DatabaseTests(unittest.TestCase):
                     "pollutants": {"Benzene": {"pounds": benzene, "status": "reviewed" if benzene else "review",
                                                "entry_count": 2, "reasons": [] if benzene else ["why"],
                                                "source_rows": [3, 4], "delivered_entries": [], "repeated_points": []}}}
-        payload = {"schema_version": 1, "consumer": "c", "window": builder.DEFAULT_WINDOW, "source_revision": "r",
+        payload = {"window": builder.DEFAULT_WINDOW, "source_revision": "r",
                    "inputs": {}, "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
                    "incidents": [record(1, "RN1", "10.25", True, "0.1"), record(2, "RN2", None, False, None)],
                    "measures": [("toluene", 1, "2.5", "reviewed", 1, "[]", "[4]"),
@@ -431,13 +432,13 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(benzene_tiny, (0, 1))
         self.assertTrue({"measures_pollutant_micro", "incidents_county", "incidents_rn"} <= indexes)
 
-    def test_list_records_leave_out_entry_detail_but_full_records_keep_it(self):
-        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x", "county": "BEXAR",
+    def test_retired_columns_indexes_and_meta_keys_are_gone(self):
+        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x", "county": "DEWITT",
                   "facility_name": "A", "regulated_entity_name": "A", "owner_name": "A", "total_pounds": None, "default_eligible": True,
                   "source_entries": [{"contaminant": "Benzene"}],
                   "pollutants": {"Benzene": {"pounds": "1", "delivered_entries": [1], "repeated_points": [],
                                              "source_rows": [3], "status": "reviewed", "entry_count": 1, "reasons": []}}}
-        payload = {"schema_version": 1, "consumer": "c", "window": builder.DEFAULT_WINDOW, "source_revision": "r",
+        payload = {"window": builder.DEFAULT_WINDOW, "source_revision": "r",
                    "inputs": {}, "incidents": [record], "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
                    "measures": [("toluene", 7, "2.5", "reviewed", 1, "[]", "[4]")],
                    "pollutant_index": [{"key": "toluene", "label": "Toluene", "incidents": 1, "listed": False}]}
@@ -445,16 +446,32 @@ class DatabaseTests(unittest.TestCase):
             path = Path(temp) / "incidents.db"
             builder.write_db(path, payload, "v1", {"result": "passed"})
             db = sqlite3.connect(path)
-            lean, full = db.execute("SELECT lean, full FROM incidents WHERE incident_id = 7").fetchone()
+            columns = [c[1] for c in db.execute("PRAGMA table_info(incidents)")]
+            indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            keys = {r[0] for r in db.execute("SELECT key FROM meta")}
+            record_json = json.loads(db.execute("SELECT record FROM incidents WHERE incident_id = 7").fetchone()[0])
             window = json.loads(db.execute("SELECT value FROM meta WHERE key = 'window'").fetchone()[0])
             measure = db.execute("SELECT pollutant, incident_id, pounds, status FROM measures").fetchall()
             index = db.execute("SELECT key, label, incidents, listed FROM pollutant_index").fetchall()
-        self.assertNotIn("source_entries", json.loads(lean))
-        self.assertEqual(json.loads(lean)["pollutants"]["Benzene"], {"pounds": "1", "source_rows": [3], "status": "reviewed", "entry_count": 1, "reasons": []})
-        self.assertEqual(json.loads(full)["source_entries"], [{"contaminant": "Benzene"}])
+            counties = db.execute("SELECT county, title FROM counties").fetchall()
+        self.assertNotIn("lean", columns)
+        self.assertNotIn("full", columns)
+        self.assertNotIn("incidents_iso", indexes)
+        self.assertFalse({"schema_version", "consumer"} & keys)
+        self.assertIn("source_entries", record_json)
         self.assertEqual(window, builder.DEFAULT_WINDOW)
         self.assertEqual(measure, [("Benzene", 7, "1", "reviewed"), ("toluene", 7, "2.5", "reviewed")])
         self.assertEqual(index, [("toluene", "Toluene", 1, 0)])
+        self.assertEqual(counties, [("DEWITT", "DeWitt")])
+
+    def test_county_titles_must_uppercase_back_to_the_stored_county(self):
+        self.assertEqual(builder.county_titles(["VAN ZANDT", "DEWITT", "BEXAR"]),
+                         [("BEXAR", "Bexar"), ("DEWITT", "DeWitt"), ("VAN ZANDT", "Van Zandt")])
+        with patch.object(builder, "county_name", return_value="Wrong"):
+            with self.assertRaisesRegex(ValueError, "does not uppercase back"):
+                builder.county_titles(["BEXAR"])
+        with self.assertRaisesRegex(ValueError, "letters and spaces"):
+            builder.county_titles(["ST. CLAIR"])  # api.php refuses a county with anything else
 
 
 def known_snapshot_checks(payload):

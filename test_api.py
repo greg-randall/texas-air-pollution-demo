@@ -57,7 +57,7 @@ INCIDENTS = [
 
 
 def payload():
-    return {"schema_version": 1, "consumer": "c", "window": {"start": "2024-01-01", "end": "2024-12-31"},
+    return {"window": {"start": "2024-01-01", "end": "2024-12-31"},
             "source_revision": "r", "inputs": {}, "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
             "incidents": INCIDENTS,
             "measures": [("toluene", 101, "3.5", "reviewed", 1, "[]", "[4]"),
@@ -197,12 +197,23 @@ class ListEndpointTests(unittest.TestCase):
                     {"order": "up"}, {"limit": "0"}, {"limit": "201"}, {"limit": "x"}, {"offset": "-1"},
                     {"left_out": "yes"}):
             self.assertEqual(self.request(v=V, **bad)[0], 400, bad)
-        # The old endpoints still answer without v.
-        status, _, old = self.request(start="2024-01-01", end="2024-01-31")
-        self.assertEqual(status, 200)
-        self.assertEqual([r["incident_id"] for r in old["incidents"]], ["101", "103", "104", "102", "105"])
-        status, _, measures = self.request(pollutant="toluene")
-        self.assertEqual((status, sorted(measures["measures"])), (200, ["101", "103"]))
+        # The old endpoints are gone: a request with no recognised parameter, or only a retired one, is a 400 that loads no data.
+        for retired in ({}, {"id": "101"}, {"meta": "1"}, {"pollutants": "1"}, {"junk": "x"}):
+            status, headers, body = self.request(**retired)
+            self.assertEqual((status, list(body)), (400, ["error"]), retired)
+            self.assertEqual(headers["Cache-Control"], "no-store", retired)
+        # A start/end range or a pollutant without v is the old list (or a typo): also 400, not data.
+        self.assertEqual(self.request(start="2024-01-01", end="2024-01-31")[0], 400)
+        self.assertEqual(self.request(pollutant="toluene")[0], 400)
+
+    def test_county_is_sent_as_its_title_and_matched_in_capitals(self):
+        self.assertEqual(self.listing(county="Zavala")["total"], 1)
+        self.assertEqual(self.listing(county="zavala")["total"], 1)
+        self.assertEqual(self.listing(county="ZAVALA")["total"], 1)
+        self.assertEqual(self.listing(county="Bexar", pollutant="Benzene")["base"], 3)
+        self.assertEqual(self.facilities(county="Zavala")["total"], 1)
+        self.assertEqual(self.request(v=V, county="Nowhere")[0], 400)
+        self.assertEqual(self.request(v=V, county="Zav ala")[0], 400)
 
     def test_cache_and_server_timing_headers(self):
         status, headers, _ = self.request(v=V, q="acme")

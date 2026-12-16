@@ -29,9 +29,6 @@ INCIDENT_FIELDS = ["incident_id", "owner_name", "regulated_entity_name", "county
                    "latitude", "longitude", "geocode_source", "physical_location", "cause"]
 # Left out of the all-pollutant pound total (still listed in the chemical list and saved entries).
 NOT_COUNTED = {"carbon dioxide", "nitrogen", "water", "water (h2o)"}
-# Fields only needed when one incident is opened; the list endpoint leaves them out.
-HEAVY_FIELDS = ("source_entries", "chemicals_detail")
-HEAVY_MEASURE_FIELDS = ("delivered_entries", "repeated_points")
 DISPLAY = {"RN102584026": "Valero Port Arthur refinery", "RN100209451": "Motiva Port Arthur refinery",
            "RN102457520": "TotalEnergies Port Arthur refinery"}
 # The revision test_dashboard.py's known-answer checks were reviewed against.
@@ -529,7 +526,7 @@ def prepare(root, window=None):
 
     pollutant_index = [{"key": key, "label": label(key), "incidents": n, "listed": key in LISTED}
                        for key, n in sorted(counts.items())]
-    payload = {"schema_version": 1, "consumer": CONSUMER, "window": window, "source_revision": revision,
+    payload = {"window": window, "source_revision": revision,
                "measures": sorted(extras), "pollutant_index": pollutant_index,
                "inputs": inputs, "incidents": incidents, "reviews": reviews,
                "pollutants": list(dict.fromkeys(ALIASES.values())),
@@ -580,20 +577,18 @@ CREATE TABLE incidents (
     total_micro INTEGER,        -- all-pollutant pounds x 10^6 (whole hundredths, so a multiple of 10^4); NULL when unknown
     total_under_hundredth INTEGER NOT NULL DEFAULT 0,  -- 1 when the total is "<0.01": filed above zero, 0 here
     search_text TEXT NOT NULL,  -- lowercase names, RN and ID joined with newlines
-    record TEXT NOT NULL,       -- JSON record with detail, as the list endpoint sends it
-    lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail (retired in a later task)
-    full TEXT NOT NULL    -- JSON record with every saved contaminant entry (retired in a later task)
+    record TEXT NOT NULL        -- JSON record with detail, as the list endpoint sends it
 );
 -- api.php lists, counts and sorts from these covering indexes and reads the record only for the rows on the page:
 -- reading table rows to test iso or eligible was 30 s for one month on the local drive (see the Task 4 commit).
 -- incidents_search is partial so that only queries that say "search_text IS NOT NULL" (every search) can use it;
 -- the others keep to the narrower incidents_list, which is about a third of the size to scan.
-CREATE INDEX incidents_iso ON incidents (iso);  -- the old start/end list (retired in a later task)
 CREATE INDEX incidents_list ON incidents (eligible, iso, total_micro, county, facility_rn, total_under_hundredth);
 CREATE INDEX incidents_search ON incidents (eligible, iso, total_micro, county, facility_rn, search_text, facility_name,
     total_under_hundredth) WHERE search_text IS NOT NULL;
 CREATE INDEX incidents_rn ON incidents (facility_rn, eligible, iso, total_micro, total_under_hundredth);
 CREATE INDEX incidents_county ON incidents (county, eligible, iso, total_micro, total_under_hundredth);
+CREATE TABLE counties (county TEXT PRIMARY KEY, title TEXT NOT NULL);  -- as filed, and the title the page shows and sends
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE measures (  -- one row per incident and pollutant, the listed five included
     pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, micro INTEGER,
@@ -621,11 +616,16 @@ def search_text(record):
     return "\n".join(str(record[f]) for f in fields).lower()
 
 
-def lean(record):
-    slim = {k: v for k, v in record.items() if k not in HEAVY_FIELDS}
-    slim["pollutants"] = {p: {k: v for k, v in m.items() if k not in HEAVY_MEASURE_FIELDS}
-                          for p, m in record["pollutants"].items()}
-    return slim
+def county_titles(counties):
+    """[(county as filed, title)] in title order. The page sends the title and api.php uppercases it, so every title must
+    be letters and spaces that uppercase back to the stored county; anything else fails the build."""
+    rows = []
+    for county in sorted(set(counties)):
+        title = county_name(county)
+        require(re.fullmatch(r"[A-Za-z ]+", title) is not None, f"County title {title!r} is not letters and spaces")
+        require(title.upper() == county, f"County title {title!r} does not uppercase back to {county!r}")
+        rows.append((county, title))
+    return sorted(rows, key=lambda row: (row[1], row[0]))
 
 
 def write_db(path, payload, version, checks):
@@ -635,11 +635,12 @@ def write_db(path, payload, version, checks):
     db = sqlite3.connect(temp)
     try:
         db.executescript(SCHEMA)
-        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        ((int(r["incident_id"]), r["iso"], r["facility_rn"], r["county"], r["facility_name"],
                          int(bool(r["default_eligible"])), to_micro(r["total_pounds"]),
-                         int(r["total_pounds"] == BELOW_HUNDREDTH), search_text(r), text(r), text(lean(r)), text(r))
+                         int(r["total_pounds"] == BELOW_HUNDREDTH), search_text(r), text(r))
                         for r in payload["incidents"]))
+        db.executemany("INSERT INTO counties VALUES (?, ?)", county_titles(r["county"] for r in payload["incidents"]))
         listed = ((name, int(r["incident_id"]), m["pounds"], m["status"], m["entry_count"], text(m["reasons"]),
                    text(m["source_rows"])) for r in payload["incidents"] for name, m in r["pollutants"].items())
         db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -647,8 +648,7 @@ def write_db(path, payload, version, checks):
                         for p, i, pounds, *rest in (*listed, *payload["measures"])))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        ((e["key"], e["label"], e["incidents"], int(e["listed"])) for e in payload["pollutant_index"]))
-        meta = {"schema_version": payload["schema_version"], "consumer": payload["consumer"],
-                "window": payload["window"], "source_revision": payload["source_revision"],
+        meta = {"window": payload["window"], "source_revision": payload["source_revision"],
                 "data_version": version, "inputs": payload["inputs"], "checks": checks,
                 "reviews": payload["reviews"], "row_reference": payload["row_reference"],
                 "pollutants": payload["pollutants"]}
@@ -699,10 +699,7 @@ def boot_block(db_path, version):
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         meta = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")}
-        titles = {}
-        for county, title in db.execute("SELECT DISTINCT county, json_extract(record, '$.county_title')"
-                                        " FROM incidents"):
-            titles[county] = title
+        counties = [title for (title,) in db.execute("SELECT title FROM counties ORDER BY title")]
         listed_counts = dict(db.execute("SELECT label, incidents FROM pollutant_index WHERE listed = 1"))
         # The opening view's candidates, listed incidents from its first day on (incidents_list serves this); first_page
         # applies the whole rule itself.
@@ -711,7 +708,6 @@ def boot_block(db_path, version):
     finally:
         db.close()
     require(meta["data_version"] == version, "The database was built for a different data version")
-    counties = sorted(({"value": c, "title": t} for c, t in titles.items()), key=lambda x: (x["title"], x["value"]))
     return {"v": short_version(version),
             "meta": {"window": meta["window"],
                      "checks": {k: meta["checks"][k] for k in ("incidents", "default_incidents")},
