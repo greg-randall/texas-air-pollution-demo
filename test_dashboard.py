@@ -126,7 +126,7 @@ class ExportColumnTests(unittest.TestCase):
         rows = [self.row("PM10", "5"), self.row("Particulate Matter", "8"), self.row("PM2.5", "2"),
                 self.row("PM10", "4", epn="2"), self.row("Benzene", "1.5"), self.row("Water", "10"),
                 self.row("Opacity", "90", units="% OPACITY"), self.row("Toluene", "", units="POUNDS")]
-        total, detail = builder.pound_summary(rows)
+        total, detail, _ = builder.pound_summary(rows)
         self.assertEqual(total, "13.5")  # 8 + 4 particulates and 1.5 benzene; water is not counted
         # Every row is listed, whatever its units, largest quantity first.
         self.assertTrue(detail.startswith("Opacity: 90 % OPACITY; Water: 10 POUNDS; Particulate Matter: 8 POUNDS; "))
@@ -134,6 +134,139 @@ class ExportColumnTests(unittest.TestCase):
 
     def test_no_pound_rows_gives_zero(self):
         self.assertEqual(builder.pound_summary([])[0], "0.0")
+
+
+class RoundingTests(unittest.TestCase):
+    row = staticmethod(ExportColumnTests.row)
+
+    def test_each_filed_amount_rounds_half_up_to_two_decimals(self):
+        self.assertEqual(builder.round_pounds(Decimal("0.005")), Decimal("0.01"))
+        self.assertEqual(builder.round_pounds(Decimal("0.0049")), Decimal("0"))
+        self.assertEqual(str(builder.round_pounds(Decimal("13299.1729"))), "13299.17")
+        self.assertEqual(str(builder.round_pounds(Decimal("2.675"))), "2.68")
+        # Two decimals or fewer keep their filed text.
+        for filed in ("1.5", "1.50", "100", "0", "0.01"):
+            self.assertEqual(str(builder.round_pounds(Decimal(filed))), filed)
+        self.assertIsNone(builder.round_pounds(None))
+
+    def test_above_zero_but_rounding_to_zero_is_flagged_and_exact_zero_is_not(self):
+        self.assertEqual(builder.pounds_text(Decimal("0.0049"), Decimal("0.00")), "<0.01")
+        self.assertEqual(builder.pounds_text(Decimal("0.00001"), Decimal("0.00")), "<0.01")
+        self.assertEqual(builder.pounds_text(Decimal("0"), Decimal("0")), "0")
+        self.assertEqual(builder.pounds_text(Decimal("0.005"), Decimal("0.01")), "0.01")
+        self.assertIsNone(builder.pounds_text(None, None))
+        self.assertEqual(builder.pounds_value("<0.01"), Decimal(0))  # sorts and sums as zero
+        self.assertEqual(builder.pounds_value("2.5"), Decimal("2.5"))
+        self.assertIsNone(builder.pounds_value(None))
+
+    def test_incident_total_is_the_exact_sum_of_rounded_amounts(self):
+        total, _, exact = builder.pound_summary([self.row("Benzene", "13299.1729")])
+        self.assertEqual((total, exact), ("13299.17", Decimal("13299.1729")))
+        # 1.005 + 1.005 is 2.01 rounded once at the end, but each amount rounds to 1.01 first: 2.02.
+        total, _, exact = builder.pound_summary([self.row("Benzene", "1.005"), self.row("Toluene", "1.005")])
+        self.assertEqual((total, exact), ("2.02", Decimal("2.010")))
+        self.assertNotEqual(builder.round_pounds(exact), Decimal(total))
+        # Whole and one-decimal totals keep the text they had: at least one decimal, no trailing zeros.
+        self.assertEqual(builder.pound_summary([self.row("Benzene", "100"), self.row("Toluene", "1.10")])[0], "101.1")
+        self.assertEqual(builder.pound_summary([self.row("Benzene", "100.00")])[0], "100.0")
+
+    def test_incident_total_of_only_tiny_amounts_is_flagged(self):
+        self.assertEqual(builder.pound_summary([self.row("Benzene", "0.0049"), self.row("Toluene", "0.004")])[0], "<0.01")
+        self.assertEqual(builder.pound_summary([self.row("PM10", "0.004"), self.row("Particulate Matter", "0.003")])[0],
+                         "<0.01")
+        self.assertEqual(builder.pound_summary([self.row("Benzene", "0")])[0], "0.0")  # filed as zero: not flagged
+        self.assertEqual(builder.pound_summary([self.row("Benzene", "0.0049"), self.row("Toluene", "1")])[0], "1.0")
+
+    def test_chemical_list_decimal_is_rounded_but_the_filed_text_is_kept(self):
+        parsed = builder.detail_entries("Benzene: 0.0049 POUNDS; Benzene: 13299.1729 POUNDS")
+        self.assertEqual([(x["quantity"], x["decimal"]) for x in parsed["Benzene"]],
+                         [("0.0049", "<0.01"), ("13299.1729", "13299.17")])
+
+    def test_pollutant_report_sums_rounded_amounts(self):
+        report = builder.pollutant_report({"1": [(2, {"contaminant": "Propane", "est_quantity": "1.005", "units": "POUNDS"})],
+                                           "2": [(3, {"contaminant": "Propane", "est_quantity": "1.005", "units": "POUNDS"})]})
+        self.assertEqual(report["unranked"], [{"name": "Propane", "incidents": 2, "pounds": "2.02"}])
+
+    def test_flagged_total_sorts_as_zero_on_the_first_page(self):
+        def record(n, total):
+            return {"incident_id": str(n), "iso": "2025-01-01T00:00:00", "total_pounds": total, "default_eligible": True}
+        first = builder.first_page({"incidents": [record(1, "<0.01"), record(2, "0.0"), record(3, "0.01")]},
+                                   builder.DEFAULT_WINDOW)
+        # Ties with the exact zero, so the larger incident ID comes first.
+        self.assertEqual([r["incident_id"] for r in first["incidents"]], ["3", "2", "1"])
+        self.assertEqual([r["weight"] for r in first["incidents"]], ["0.01", "0.0", "<0.01"])
+
+
+class PrepareTests(unittest.TestCase):
+    """prepare() on a tiny set of saved files: each pollutant's amount is the sum of its rounded entries."""
+    INCIDENTS = ["incident_id", "incident_status", "report_type", "report_date", "owner_name", "cn", "regulated_entity_name",
+                 "rn", "physical_location", "county", "event_type", "event_start", "event_end", "event_duration",
+                 "notification_date", "notification_method", "notification_jurisdictions", "publication_status", "cause",
+                 "actions", "basis", "latitude", "longitude", "geocode_source"]
+    CONTAMINANTS = ["incident_id", "incident_status", "report_type", "report_date", "owner_name", "regulated_entity_name",
+                    "county", "event_type", "event_start", "event_end", "ep_name", "epn", "contaminant", "est_quantity", "units",
+                    "emission_limit", "limit_units", "authorization", "latitude", "longitude", "geocode_source"]
+    MASTER = ["INCIDENT NO.", "RN", "RE NAME", "START DATE/TIME", "END DATE/TIME", "REPORT TYPE", "REPORT DATE", "EVENT TYPE",
+              "ASSOCIATED CUSTOMER", "COUNTY", "TCEQ REGION", "source_month"]
+
+    @staticmethod
+    def write_zip(path, member, header, rows):
+        import csv
+        import io
+        import zipfile
+        text = io.StringIO()
+        writer = csv.DictWriter(text, header, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr(member, text.getvalue())
+
+    def make_root(self, folder):
+        research = folder / "research"
+        research.mkdir()
+        incident = {"incident_status": "CLOSED", "report_type": "FINAL", "owner_name": "Owner Co", "rn": "RN100000001",
+                    "regulated_entity_name": "ACME PLANT", "physical_location": "SOMEWHERE", "county": "HARRIS",
+                    "event_type": "EMISSIONS EVENT", "event_start": "01/02/2024 10:00 AM", "event_end": "01/02/2024 11:00 AM",
+                    "cause": "A leak"}
+        self.write_zip(research / "greg-incidents.zip", "incidents.csv", self.INCIDENTS,
+                       [{**incident, "incident_id": "1"}, {**incident, "incident_id": "2"}])
+        self.write_zip(research / "greg-master-index.zip", "eer_master_all.csv", self.MASTER,
+                       [{"INCIDENT NO.": i, "RN": "RN100000001", "TCEQ REGION": "REGION 12 - HOUSTON"} for i in ("1", "2")])
+        entries = [("1", "Benzene", "0.0049", "A"), ("1", "H2S", "13299.1729", "A"), ("1", "Propane", "0", "A"),
+                   ("1", "Toluene", "1.005", "A"), ("1", "Toluene", "1.005", "B"), ("2", "Benzene", "0.004", "A")]
+        self.write_zip(research / "greg-incident-contaminants.zip", "incident_contaminants.csv", self.CONTAMINANTS,
+                       [{"incident_id": i, "report_type": "FINAL", "report_date": "01/03/2024", "ep_name": "Stack " + epn,
+                         "epn": epn, "contaminant": name, "est_quantity": quantity, "units": "POUNDS"}
+                        for i, name, quantity, epn in entries])
+        (research / "greg-contaminant-aliases-conservative.yaml").write_text("Propane:\n- PROPANE\n")
+        revision = "a" * 40
+        lines = [json.dumps({"url": f"https://example.org/x/tceq-air-quality-events/{revision}/{name}", "path": name,
+                             "sha256": builder.sha(research / name), "retrieved": "2026-12-16"})
+                 for name in ("greg-incidents.zip", "greg-master-index.zip", "greg-incident-contaminants.zip",
+                              "greg-contaminant-aliases-conservative.yaml")]
+        (research / "greg-contaminants-manifest.jsonl").write_text("\n".join(lines) + "\n")
+
+    def test_every_pollutant_amount_is_the_sum_of_rounded_entries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_root(Path(temp))
+            try:
+                payload, checks = builder.prepare(Path(temp), {"start": "2024-01-01", "end": "2024-12-31"})
+            finally:
+                builder.MERGES.clear()
+                builder.MERGE_LABELS.clear()
+        by_id = {r["incident_id"]: r for r in payload["incidents"]}
+        one = by_id["1"]
+        self.assertEqual({p: (m["pounds"], m["under_hundredth"]) for p, m in one["pollutants"].items()},
+                         {"Benzene": ("<0.01", True), "Hydrogen sulfide": ("13299.17", False)})
+        self.assertEqual({m[0]: m[2] for m in payload["measures"] if m[1] == 1}, {"propane": "0", "toluene": "2.02"})
+        # 0.00 + 13299.17 + 0 + 1.01 + 1.01: the exact sum of the rounded amounts.
+        self.assertEqual((one["total_pounds"], one["total_under_hundredth"]), ("13301.19", False))
+        self.assertEqual((by_id["2"]["total_pounds"], by_id["2"]["total_under_hundredth"]), ("<0.01", True))
+        self.assertEqual(by_id["2"]["pollutants"]["Benzene"]["pounds"], "<0.01")
+        self.assertEqual(payload["rounding"], {"incident_totals": 2, "incident_totals_changed": 2,
+                                               "incident_totals_under_hundredth": 1, "measure_amounts": 5,
+                                               "measure_amounts_changed": 4, "measure_amounts_under_hundredth": 2})
+        self.assertEqual((checks["incidents"], checks["pollutant_amounts_held"]), (2, 0))
 
 
 class PollutantTests(unittest.TestCase):
@@ -205,13 +338,15 @@ class PollutantTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
-    def test_to_micro_is_exact_and_rejects_more_than_six_decimals(self):
+    def test_to_micro_is_exact_and_rejects_more_than_two_decimals(self):
         self.assertEqual(builder.to_micro("1888431.00"), 1888431000000)
-        self.assertEqual(builder.to_micro("0.000001"), 1)
+        self.assertEqual(builder.to_micro("0.01"), 10000)
         self.assertEqual(builder.to_micro("5"), 5000000)
+        self.assertEqual(builder.to_micro("<0.01"), 0)  # filed above zero, rounded to 0.00: sorts and sums as zero
         self.assertIsNone(builder.to_micro(None))
-        with self.assertRaises(ValueError):
-            builder.to_micro("0.0000001")
+        for bad in ("0.001", "0.000001"):
+            with self.assertRaises(ValueError):
+                builder.to_micro(bad)
 
     def test_columns_and_one_measures_table_hold_exact_integers(self):
         def record(n, rn, total, eligible, benzene):
@@ -225,8 +360,11 @@ class DatabaseTests(unittest.TestCase):
                    "inputs": {}, "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
                    "incidents": [record(1, "RN1", "10.25", True, "0.1"), record(2, "RN2", None, False, None)],
                    "measures": [("toluene", 1, "2.5", "reviewed", 1, "[]", "[4]"),
-                                ("toluene", 2, None, "review", 0, '["x"]', "[]")],
+                                ("toluene", 2, None, "review", 0, '["x"]', "[]"),
+                                ("xylene", 1, "<0.01", "reviewed", 1, "[]", "[5]"),
+                                ("xylene", 2, "0", "reviewed", 1, "[]", "[6]")],
                    "pollutant_index": []}
+        payload["incidents"].append(record(3, "RN3", "<0.01", True, "<0.01"))
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "incidents.db"
             builder.write_db(path, payload, "v1", {"result": "passed"})
@@ -236,13 +374,23 @@ class DatabaseTests(unittest.TestCase):
             benzene = db.execute("SELECT incident_id, pounds, micro, status, entry_count, reasons, source_rows FROM measures"
                                  " WHERE pollutant = 'Benzene' ORDER BY 1").fetchall()
             total = db.execute("SELECT SUM(micro) FROM measures WHERE pollutant = 'toluene'").fetchone()[0]
+            xylene = db.execute("SELECT incident_id, pounds, micro, under_hundredth FROM measures"
+                                " WHERE pollutant = 'xylene' ORDER BY 1").fetchall()
+            flagged = db.execute("SELECT incident_id, total_micro, total_under_hundredth FROM incidents ORDER BY 1").fetchall()
+            benzene_tiny = db.execute("SELECT micro, under_hundredth FROM measures WHERE pollutant = 'Benzene'"
+                                      " AND incident_id = 3").fetchone()
             indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
         self.assertEqual(rows[0][1:5], ("BEXAR", 1, 10250000, "acme plant\nacme\nowner co\nrn1\n1"))
         self.assertEqual(rows[1][1:4], ("BEXAR", 0, None))
         self.assertIn("source_entries", json.loads(rows[0][5]))
         self.assertEqual(benzene, [(1, "0.1", 100000, "reviewed", 2, "[]", "[3,4]"),
-                                   (2, None, None, "review", 2, '["why"]', "[3,4]")])
+                                   (2, None, None, "review", 2, '["why"]', "[3,4]"),
+                                   (3, "<0.01", 0, "reviewed", 2, "[]", "[3,4]")])
         self.assertEqual(total, 2500000)  # exactly 2.5 pounds in micro-pounds
+        # "<0.01" is stored as zero with its flag; an amount filed as exactly zero is not flagged.
+        self.assertEqual(xylene, [(1, "<0.01", 0, 1), (2, "0", 0, 0)])
+        self.assertEqual(flagged, [(1, 10250000, 0), (2, None, 0), (3, 0, 1)])
+        self.assertEqual(benzene_tiny, (0, 1))
         self.assertTrue({"measures_pollutant_micro", "incidents_county", "incidents_rn"} <= indexes)
 
     def test_list_records_leave_out_entry_detail_but_full_records_keep_it(self):
@@ -274,6 +422,7 @@ class DatabaseTests(unittest.TestCase):
 def known_snapshot_checks(payload):
     """Known answers reviewed by hand for Sep 2023 to Aug 2026 at revision d7ce996. Not applicable to other data."""
     require = builder.require
+    value = builder.pounds_value  # amount text as a Decimal; "<0.01" is zero
     rows = payload["incidents"]
     by_id = {r["incident_id"]: r for r in rows}
     regions = Counter(r["region"] for r in rows)
@@ -283,21 +432,21 @@ def known_snapshot_checks(payload):
     require(len({r["county"] for r in rows}) == 145, "Expected 145 counties as filed")
     for region, n in {"REGION 07 - MIDLAND": 2820, "REGION 10 - BEAUMONT": 333, "REGION 15 - HARLINGEN": 5}.items():
         require(regions[region] == n, f"Unexpected count in {region}")
-    final = sorted((r for r in rows if r["default_eligible"] and r["total_pounds"] is not None), key=lambda r: Decimal(r["total_pounds"]), reverse=True)
-    require(final[0]["incident_id"] == "423364" and Decimal(final[0]["total_pounds"]) == Decimal("1888431"), "Default statewide leader changed")
-    require(max(rows, key=lambda r: Decimal(r["total_pounds"] or "-1"))["incident_id"] == "459905", "All-filings leader changed")
+    final = sorted((r for r in rows if r["default_eligible"] and r["total_pounds"] is not None), key=lambda r: value(r["total_pounds"]), reverse=True)
+    require(final[0]["incident_id"] == "423364" and value(final[0]["total_pounds"]) == Decimal("1888431"), "Default statewide leader changed")
+    require(max(rows, key=lambda r: value(r["total_pounds"] or "-1"))["incident_id"] == "459905", "All-filings leader changed")
     require(by_id["459905"]["filing_warnings"], "Projected-end warning missing")
     for rn, count in {"RN102584026": 20, "RN100209451": 18, "RN102457520": 44}.items():
         require(sum(r["facility_rn"] == rn for r in rows) == count, f"Facility count changed: {rn}")
     valero = [r for r in rows if r["facility_rn"] == "RN102584026"]
-    require(max(valero, key=lambda r: Decimal(r["total_pounds"]))["incident_id"] == "455167", "Valero largest incident changed")
+    require(max(valero, key=lambda r: value(r["total_pounds"]))["incident_id"] == "455167", "Valero largest incident changed")
     r = by_id["455167"]
-    require(Decimal(r["total_pounds"]) == Decimal("157486.21"), "All-pollutant decimal lost")
-    require(Decimal(r["pollutants"]["Sulfur dioxide"]["pounds"]) == Decimal("76170.30") and r["pollutants"]["Sulfur dioxide"]["entry_count"] == 24, "Sulfur dioxide check failed")
-    require(Decimal(r["pollutants"]["Benzene"]["pounds"]) == Decimal("8.75") and r["pollutants"]["Benzene"]["entry_count"] == 2, "Benzene check failed")
-    benzene = sorted((r for r in valero if r["pollutants"].get("Benzene", {}).get("pounds") is not None), key=lambda r: Decimal(r["pollutants"]["Benzene"]["pounds"]), reverse=True)
+    require(value(r["total_pounds"]) == Decimal("157486.21"), "All-pollutant decimal lost")
+    require(value(r["pollutants"]["Sulfur dioxide"]["pounds"]) == Decimal("76170.30") and r["pollutants"]["Sulfur dioxide"]["entry_count"] == 24, "Sulfur dioxide check failed")
+    require(value(r["pollutants"]["Benzene"]["pounds"]) == Decimal("8.75") and r["pollutants"]["Benzene"]["entry_count"] == 2, "Benzene check failed")
+    benzene = sorted((r for r in valero if r["pollutants"].get("Benzene", {}).get("pounds") is not None), key=lambda r: value(r["pollutants"]["Benzene"]["pounds"]), reverse=True)
     require([r["incident_id"] for r in benzene] == ["455167", "433865", "412281", "429041", "448128"], "Valero benzene order failed")
-    require([Decimal(r["pollutants"]["Benzene"]["pounds"]) for r in benzene] == list(map(Decimal, ["8.75", "8.07", "3.84", "3.07", "2.66"])), "Benzene masses failed")
+    require([value(r["pollutants"]["Benzene"]["pounds"]) for r in benzene] == list(map(Decimal, ["8.75", "8.07", "3.84", "3.07", "2.66"])), "Benzene masses failed")
     require(by_id["456921"]["report_type"] == "FINAL" and by_id["456921"]["incident_status"] == "OPEN", "Independent filing and incident labels failed")
     require(by_id["458089"]["report_type"] == "INITIAL", "Motiva initial label failed")
     require({"455708", "457831", "456805"}.issubset({r["incident_id"] for r in payload["reviews"]}), "Known version conflicts were not held")

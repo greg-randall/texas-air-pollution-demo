@@ -50,6 +50,9 @@ INCIDENTS = [
     # One facility with a known and an unknown total, in the 2023 window.
     record(107, "RN400000004", "Mixed Works", "KARNES", "2023-07-01T10:00:00", True, "0.5"),
     record(108, "RN400000004", "Mixed Works", "KARNES", "2023-07-02T10:00:00", True, None),
+    # One facility whose only amounts are a total filed above zero that rounds to 0.00 and a total filed as zero.
+    record(109, "RN500000005", "Tiny Works", "KARNES", "2023-08-01T10:00:00", True, "<0.01", total_under_hundredth=True),
+    record(110, "RN500000005", "Tiny Works", "KARNES", "2023-08-02T10:00:00", True, "0.0"),
 ]
 
 
@@ -58,9 +61,14 @@ def payload():
             "source_revision": "r", "inputs": {}, "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
             "incidents": INCIDENTS,
             "measures": [("toluene", 101, "3.5", "reviewed", 1, "[]", "[4]"),
-                         ("toluene", 103, "1.25", "reviewed", 2, "[]", "[5,6]")],
+                         ("toluene", 103, "1.25", "reviewed", 2, "[]", "[5,6]"),
+                         # Xylene: 105 filed above zero but under 0.005 lb, 101 filed as zero.
+                         ("xylene", 101, "0", "reviewed", 1, "[]", "[10]"),
+                         ("xylene", 103, "0.02", "reviewed", 1, "[]", "[11]"),
+                         ("xylene", 105, "<0.01", "reviewed", 1, "[]", "[12]")],
             "pollutant_index": [{"key": "Benzene", "label": "Benzene", "incidents": 3, "listed": True},
                                 {"key": "toluene", "label": "Toluene", "incidents": 2, "listed": False},
+                                {"key": "xylene", "label": "Xylene", "incidents": 3, "listed": False},
                                 {"key": "carbon monoxide", "label": "Carbon monoxide", "incidents": 0, "listed": False}]}
 
 
@@ -168,7 +176,8 @@ class ListEndpointTests(unittest.TestCase):
         self.assertEqual(self.ids(body), ["101", "103"])
         self.assertEqual([r["weight"] for r in body["incidents"]], ["3.5", "1.25"])
         self.assertEqual(body["incidents"][1]["pollutants"],
-                         {"Toluene": {"pounds": "1.25", "status": "reviewed", "entry_count": 2, "reasons": [],
+                         {"Toluene": {"pounds": "1.25", "under_hundredth": False, "status": "reviewed", "entry_count": 2,
+                                      "reasons": [],
                                       "source_rows": [5, 6]}})
         self.assertEqual(set(body["incidents"][0]["pollutants"]), {"Benzene", "Toluene"})
         self.assertEqual((body["total"], body["base"], body["held"]), (2, 4, 0))
@@ -345,6 +354,35 @@ class ListEndpointTests(unittest.TestCase):
         self.assertEqual((body["facilities"][0]["incidents"], body["facilities"][0]["unknown"]), (2, 1))
         _, _, _, rows = self.download(view="facilities", start="2023-01-01", end="2023-12-31", facility="RN400000004")
         self.assertEqual(rows[1][4:6], ["0.5", "0.5"])
+
+    def test_amounts_under_a_hundredth_show_as_less_than_and_sort_as_zero(self):
+        body = self.listing(pollutant="Xylene")
+        # The flagged 105 ties with 101's exact zero, so the larger ID comes first, as for any equal amounts.
+        self.assertEqual(self.ids(body), ["103", "105", "101"])
+        self.assertEqual([r["weight"] for r in body["incidents"]], ["0.02", "<0.01", "0"])
+        self.assertEqual(body["incidents"][1]["pollutants"]["Xylene"]["under_hundredth"], True)
+        self.assertEqual(body["incidents"][2]["pollutants"]["Xylene"]["under_hundredth"], False)
+        self.assertEqual(self.ids(self.listing(pollutant="Xylene", order="asc")), ["101", "105", "103"])
+        # A facility's sum that is zero only because of such amounts says so; Acme's is 0 + "<0.01".
+        facilities = self.facilities(pollutant="Xylene")
+        self.assertEqual([(f["name"], f["pounds"]) for f in facilities["facilities"]],
+                         [("Beta 100% Works_Co", "0.02"), ("Acme Plant", "<0.01")])
+        tiny = self.facilities(start="2023-01-01", end="2023-12-31", facility="RN500000005")
+        self.assertEqual(tiny["facilities"][0]["pounds"], "<0.01")
+        self.assertEqual(self.facilities(start="2023-08-02", end="2023-08-02")["facilities"][0]["pounds"], "0.0")
+        incidents = self.listing(start="2023-08-01", end="2023-08-31")
+        self.assertEqual([(r["incident_id"], r["weight"]) for r in incidents["incidents"]], [("110", "0.0"), ("109", "<0.01")])
+        # The CSV cells are "<0.01" as is: "<" is not a formula character, so no quote is added.
+        _, _, text, rows = self.download(view="facilities", pollutant="Xylene")
+        self.assertEqual([r[4] for r in rows[1:]], ["0.02", "<0.01"])
+        self.assertIn('"<0.01"', text)
+        _, _, _, rows = self.download(view="facilities", start="2023-01-01", end="2023-12-31", facility="RN500000005")
+        self.assertEqual(rows[1][4:6], ["<0.01", "<0.01"])
+        _, _, _, rows = self.download(start="2023-08-01", end="2023-08-31")
+        row = dict(zip(rows[0], rows[2]))
+        self.assertEqual((row["incident_id"], row["selected_estimated_lb"], row["total_pounds"]), ("109", "<0.01", "<0.01"))
+        _, _, _, rows = self.download(pollutant="Xylene")
+        self.assertEqual([r[0] for r in rows[1:]], ["0.02", "<0.01", "0"])
 
     def test_first_page_matches_api_response(self):
         # A window whose opening three years start inside the data (2023-06-21: 106 is before it, 107 and 108 after),

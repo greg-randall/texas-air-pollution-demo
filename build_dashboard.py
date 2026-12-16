@@ -6,7 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import hashlib
 import io
 import json
@@ -139,6 +139,32 @@ def decimal_text(value):
     return None if value is None else format(value, "f")
 
 
+# Pound amounts are kept to two decimals. A filed amount above zero that rounds to 0.00 is shown as this text, never
+# as 0.00; it sorts and sums as zero.
+BELOW_HUNDREDTH = "<0.01"
+
+
+def round_pounds(value):
+    """A filed amount rounded once, half up, to two decimals; one with two decimals or fewer keeps its filed text."""
+    if value is None or value.as_tuple().exponent >= -2:
+        return value
+    return value.quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+def pounds_text(exact, rounded):
+    """The text of an amount, or of a sum of rounded amounts: "<0.01" when it is 0.00 only because of rounding."""
+    if rounded is None:
+        return None
+    return BELOW_HUNDREDTH if rounded == 0 and exact > 0 else decimal_text(rounded)
+
+
+def pounds_value(value):
+    """An amount's text as a Decimal; "<0.01" is zero, as it sorts and sums."""
+    if value is None:
+        return None
+    return Decimal(0) if value == BELOW_HUNDREDTH else Decimal(value)
+
+
 def date(value):
     if not value.strip():
         return None
@@ -165,14 +191,26 @@ def pm_size(name):
     return "total" if n == "particulate matter" else None
 
 
+def total_text(exact, rounded):
+    """An incident total as text: "<0.01" when it is 0.00 only because of rounding, else at least one decimal and no
+    trailing zeros (the form the total had when it was a float, so totals that rounding did not change read the same)."""
+    if rounded == 0 and exact > 0:
+        return BELOW_HUNDREDTH
+    plain = format(rounded.normalize(), "f")
+    return plain if "." in plain else plain + ".0"
+
+
 def pound_summary(rows):
-    """All-pollutant pounds and the chemical list for one incident's contaminant rows (CSV order matters).
+    """All-pollutant pounds, the chemical list and the unrounded total for one incident's contaminant rows (CSV order
+    matters).
 
     Sums every POUNDS row except carbon dioxide, nitrogen and water, counting each particulate measure once per
-    emission point (the largest of PM, PM10, PM2.5). Plain float arithmetic on purpose: the saved page was built
-    this way and decimals must match.
+    emission point (the largest of PM, PM10, PM2.5). Each amount is rounded to two decimals first (round_pounds) and
+    the total is the exact sum of the rounded amounts. The unrounded total is returned only to count what rounding
+    changed. A row counts when float() reads its quantity, as when the total was a float sum; nan or infinity makes
+    the total unknown (None), as it did then.
     """
-    total, particulates, chemicals = 0.0, {}, []
+    exact_total, total, particulates, chemicals, finite = Decimal(0), Decimal(0), {}, [], True
     for r in rows:
         name, units, raw = r["contaminant"].strip(), r["units"].strip(), r["est_quantity"].strip()
         try:
@@ -184,16 +222,25 @@ def pound_summary(rows):
             continue
         if name.lower() in NOT_COUNTED:
             continue
+        exact = number(raw)
+        if exact is None:
+            finite = False
+            continue
         size = pm_size(name)
         if size:
-            sizes = particulates.setdefault((r["epn"], r["ep_name"]), defaultdict(float))
-            sizes[size] += qty
+            sizes = particulates.setdefault((r["epn"], r["ep_name"]), {})
+            before = sizes.get(size, (Decimal(0), Decimal(0)))
+            sizes[size] = (before[0] + exact, before[1] + round_pounds(exact))
         else:
-            total += qty
+            exact_total += exact
+            total += round_pounds(exact)
     for sizes in particulates.values():
-        total += max(sizes.values())
+        exact_total += max(e for e, _ in sizes.values())
+        total += max(r for _, r in sizes.values())
     detail = "; ".join(text for _, text in sorted(chemicals, key=lambda c: -c[0]))
-    return repr(round(total, 4)), detail
+    if not finite:
+        return None, detail, None
+    return total_text(exact_total, total), detail, exact_total
 
 
 def pollutant_report(contaminants):
@@ -210,7 +257,7 @@ def pollutant_report(contaminants):
             else:
                 entry = unranked.setdefault(name.casefold(), {"name": name, "incidents": set(), "pounds": Decimal(0)})
             entry["incidents"].add(incident_id)
-            quantity = number(r["est_quantity"])
+            quantity = round_pounds(number(r["est_quantity"]))
             if quantity is not None:
                 entry["pounds"] += quantity
 
@@ -257,8 +304,9 @@ def detail_entries(text, key=None):
             continue
         m = re.fullmatch(r"\s*(\S+)\s+(.*?)\s*", quantity_unit)
         if m and m[2].upper() == "POUNDS":
+            exact = number(m[1])
             result[pollutant].append({"entry": index, "name": name.strip(), "quantity": m[1],
-                                      "decimal": decimal_text(number(m[1]))})
+                                      "decimal": pounds_text(exact, round_pounds(exact))})
     return result
 
 
@@ -313,23 +361,30 @@ def prepare(root, window=None):
             contaminants[r["incident_id"]].append((line, r))
     by_id = {}
     for incident_id, (line, source_row) in found.items():
-        total_text, chemicals_detail = pound_summary([r for _, r in contaminants[incident_id]])
-        by_id[incident_id] = (line, {**{k: source_row[k] for k in INCIDENT_FIELDS}, "total_pounds": total_text,
-                                     "chemicals_detail": chemicals_detail, "tceq_url": DETAIL_URL + incident_id})
+        total, chemicals_detail, exact_total = pound_summary([r for _, r in contaminants[incident_id]])
+        by_id[incident_id] = (line, {**{k: source_row[k] for k in INCIDENT_FIELDS}, "total_pounds": total,
+                                     "chemicals_detail": chemicals_detail, "tceq_url": DETAIL_URL + incident_id},
+                              exact_total)
+    # What rounding to two decimals changed, for the build output and source-manifest.json.
+    rounding = Counter()
 
     incidents, reviews, extras = [], [], []
     entry_fields = ["report_type", "report_date", "ep_name", "epn", "contaminant", "est_quantity", "units",
                     "emission_limit", "limit_units", "authorization"]
     for incident_id in sorted(by_id, key=int):
-        line, raw = by_id[incident_id]
+        line, raw, exact_total = by_id[incident_id]
         joins = {(r["RN"], r["TCEQ REGION"]) for _, r in master[incident_id]}
         require(len(joins) == 1, f"{incident_id}: ambiguous RN or region")
         rn, region = next(iter(joins))
         require(bool(rn) and bool(region), f"{incident_id}: missing RN or region")
         iso = date(raw["event_start"])
         require(iso is not None and window["start"] <= iso[:10] <= window["end"], f"{incident_id}: start outside date window")
-        total = number(raw["total_pounds"])
+        total = pounds_value(raw["total_pounds"])
         require(total is None or total >= 0, f"{incident_id}: negative all-pollutant mass")
+        if total is not None:
+            rounding["incident_totals"] += 1
+            rounding["incident_totals_changed"] += total != exact_total
+            rounding["incident_totals_under_hundredth"] += raw["total_pounds"] == BELOW_HUNDREDTH
         all_entries = [{**{f: r[f] for f in entry_fields}, "source_row": n}
                        for n, r in contaminants[incident_id]]
         matching = [r for r in all_entries if r["report_type"] == raw["report_type"]]
@@ -346,7 +401,9 @@ def prepare(root, window=None):
             versions = {r["report_date"] for r in entries}
             if len(versions) > 1:
                 reasons.append("More than one matching filing date")
+            # Exact amounts decide every check below; only the stored amounts are rounded.
             quantities = [number(r["est_quantity"]) for r in entries]
+            rounded = [round_pounds(q) for q in quantities]
             if any(q is None for q in quantities) or any(r["decimal"] is None for r in reported):
                 reasons.append("Missing or nonnumeric pound quantity")
             if any(q is not None and q < 0 for q in quantities):
@@ -365,14 +422,24 @@ def prepare(root, window=None):
                 reasons.append("Repeated identical entries at the same emission point")
             if not entries:
                 reasons.append("No matching filing-version pound rows")
-            amount = None if reasons else sum(quantities, Decimal(0))
+            exact = None if reasons else sum(quantities, Decimal(0))
+            amount = None if reasons else sum(rounded, Decimal(0))
+            if amount is not None:
+                rounding["measure_amounts"] += 1
+                rounding["measure_amounts_changed"] += amount != exact
+                rounding["measure_amounts_under_hundredth"] += amount == 0 and exact > 0
             repeated_points = Counter((r["epn"], r["ep_name"], r["contaminant"].casefold()) for r in entries)
-            measure = {"pounds": decimal_text(amount), "entry_count": len(entries),
+            listed_quantities = [number(r["quantity"]) for r in reported]
+            measure = {"pounds": pounds_text(exact, amount), "under_hundredth": amount == 0 and exact > 0,
+                       "entry_count": len(entries),
                        "source_rows": [r["source_row"] for r in entries], "delivered_entries": reported,
                        "status": "review" if reasons else "reviewed", "reasons": reasons,
                        "matching_version": raw["report_type"],
-                       "matching_version_pounds": decimal_text(sum(quantities, Decimal(0))) if quantities and all(q is not None for q in quantities) else None,
-                       "delivered_pounds": decimal_text(sum((number(r["quantity"]) for r in reported), Decimal(0))) if reported and all(r["decimal"] is not None for r in reported) else None,
+                       "matching_version_pounds": pounds_text(sum(quantities, Decimal(0)), sum(rounded, Decimal(0)))
+                       if quantities and all(q is not None for q in quantities) else None,
+                       "delivered_pounds": pounds_text(sum(listed_quantities, Decimal(0)),
+                                                       sum(map(round_pounds, listed_quantities), Decimal(0)))
+                       if reported and all(q is not None for q in listed_quantities) else None,
                        "repeated_points": [{"epn": k[0], "name": k[1], "contaminant": k[2], "count": n}
                                            for k, n in repeated_points.items() if n > 1]}
             if pollutant not in LISTED:
@@ -402,7 +469,8 @@ def prepare(root, window=None):
                           "facility_title": proper_case(DISPLAY.get(rn, raw["regulated_entity_name"])),
                           "location_title": proper_case(raw["physical_location"] or "No location filed"),
                           "county_title": county_name(raw["county"]), "area_title": area_name(region),
-                          "total_pounds": decimal_text(total), "pollutants": pollutants,
+                          "total_pounds": raw["total_pounds"],
+                          "total_under_hundredth": raw["total_pounds"] == BELOW_HUNDREDTH, "pollutants": pollutants,
                           "default_eligible": not exclusions, "filing_warnings": exclusions, "initial_stands_as_final": initial_stands,
                           "source_rows": {"incidents": line, "master": [n for n, _ in master[incident_id]]},
                           "source_entries": all_entries})
@@ -430,7 +498,7 @@ def prepare(root, window=None):
                "measures": sorted(extras), "pollutant_index": pollutant_index,
                "inputs": inputs, "incidents": incidents, "reviews": reviews,
                "pollutants": list(dict.fromkeys(ALIASES.values())),
-               "pollutant_report": pollutant_report(contaminants),
+               "pollutant_report": pollutant_report(contaminants), "rounding": dict(sorted(rounding.items())),
                "row_reference": "1-based CSV record number including header; ZIP rows name the inner CSV"}
     checks = validate(payload)
     return payload, checks
@@ -443,7 +511,7 @@ def validate(payload):
     require(len(rows) == len(by_id), "Duplicate incident IDs in snapshot")
     held = 0
     for r in rows:
-        total = None if r["total_pounds"] is None else Decimal(r["total_pounds"])
+        total = pounds_value(r["total_pounds"])
         require(bool(r["facility_rn"]) and bool(r["region"]) and bool(r["county"]), f"{r['incident_id']}: missing place")
         for name, m in r["pollutants"].items():
             held += m["status"] == "review"
@@ -451,7 +519,8 @@ def validate(payload):
             require((m["pounds"] is None) == (m["status"] == "review"), f"{r['incident_id']} {name}: amount and status disagree")
             # A pollutant's matching entries are a subset of the rows the all-pollutant total sums.
             if m["pounds"] is not None and total is not None:
-                require(Decimal(m["pounds"]) <= total + Decimal("0.01"), f"{r['incident_id']} {name}: exceeds incident total")
+                require(pounds_value(m["pounds"]) <= total + Decimal("0.01"),
+                        f"{r['incident_id']} {name}: exceeds incident total")
     require(held == len(payload["reviews"]), "Withheld amounts and review list disagree")
     regions = Counter(r["region"] for r in rows)
     return {"result": "passed", "incidents": len(rows), "facilities": len({r["facility_rn"] for r in rows}),
@@ -473,7 +542,8 @@ CREATE TABLE incidents (
     county TEXT NOT NULL,
     facility_name TEXT NOT NULL,  -- as the record's facility_name, for suggestions sorted by name
     eligible INTEGER NOT NULL,  -- 1 when the record is in the default view
-    total_micro INTEGER,        -- all-pollutant pounds x 10^6; NULL when unknown
+    total_micro INTEGER,        -- all-pollutant pounds x 10^6 (whole hundredths, so a multiple of 10^4); NULL when unknown
+    total_under_hundredth INTEGER NOT NULL DEFAULT 0,  -- 1 when the total is "<0.01": filed above zero, 0 here
     search_text TEXT NOT NULL,  -- lowercase names, RN and ID joined with newlines
     record TEXT NOT NULL,       -- JSON record with detail, as the list endpoint sends it
     lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail (retired in a later task)
@@ -484,14 +554,16 @@ CREATE TABLE incidents (
 -- incidents_search is partial so that only queries that say "search_text IS NOT NULL" (every search) can use it;
 -- the others keep to the narrower incidents_list, which is about a third of the size to scan.
 CREATE INDEX incidents_iso ON incidents (iso);  -- the old start/end list (retired in a later task)
-CREATE INDEX incidents_list ON incidents (eligible, iso, total_micro, county, facility_rn);
-CREATE INDEX incidents_search ON incidents (eligible, iso, total_micro, county, facility_rn, search_text, facility_name)
-    WHERE search_text IS NOT NULL;
-CREATE INDEX incidents_rn ON incidents (facility_rn, eligible, iso, total_micro);
-CREATE INDEX incidents_county ON incidents (county, eligible, iso, total_micro);
+CREATE INDEX incidents_list ON incidents (eligible, iso, total_micro, county, facility_rn, total_under_hundredth);
+CREATE INDEX incidents_search ON incidents (eligible, iso, total_micro, county, facility_rn, search_text, facility_name,
+    total_under_hundredth) WHERE search_text IS NOT NULL;
+CREATE INDEX incidents_rn ON incidents (facility_rn, eligible, iso, total_micro, total_under_hundredth);
+CREATE INDEX incidents_county ON incidents (county, eligible, iso, total_micro, total_under_hundredth);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE measures (  -- one row per incident and pollutant, the listed five included
-    pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, micro INTEGER, status TEXT NOT NULL,
+    pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, micro INTEGER,
+    under_hundredth INTEGER NOT NULL DEFAULT 0,  -- 1 when pounds is "<0.01" (micro is then 0)
+    status TEXT NOT NULL,
     entry_count INTEGER NOT NULL, reasons TEXT NOT NULL, source_rows TEXT NOT NULL,
     PRIMARY KEY (pollutant, incident_id)
 ) WITHOUT ROWID;
@@ -501,11 +573,11 @@ CREATE TABLE pollutant_index (key TEXT PRIMARY KEY, label TEXT NOT NULL, inciden
 
 
 def to_micro(value):
-    """Decimal pound text as an exact integer number of micro-pounds; None stays None; more than 6 decimals fails."""
+    """Pound text as an exact integer number of micro-pounds; None stays None; "<0.01" is 0; more than 2 decimals fails."""
     if value is None:
         return None
-    micro = Decimal(value) * 1000000
-    require(micro == micro.to_integral_value(), f"Amount {value} has more than 6 decimals")
+    micro = pounds_value(value) * 1000000
+    require(micro % 10000 == 0, f"Amount {value} has more than 2 decimals")
     return int(micro)
 
 
@@ -528,15 +600,16 @@ def write_db(path, payload, version, checks):
     db = sqlite3.connect(temp)
     try:
         db.executescript(SCHEMA)
-        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        ((int(r["incident_id"]), r["iso"], r["facility_rn"], r["county"], r["facility_name"],
-                         int(bool(r["default_eligible"])),
-                         to_micro(r["total_pounds"]), search_text(r), text(r), text(lean(r)), text(r))
+                         int(bool(r["default_eligible"])), to_micro(r["total_pounds"]),
+                         int(r["total_pounds"] == BELOW_HUNDREDTH), search_text(r), text(r), text(lean(r)), text(r))
                         for r in payload["incidents"]))
         listed = ((name, int(r["incident_id"]), m["pounds"], m["status"], m["entry_count"], text(m["reasons"]),
                    text(m["source_rows"])) for r in payload["incidents"] for name, m in r["pollutants"].items())
-        db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       ((p, i, pounds, to_micro(pounds), *rest) for p, i, pounds, *rest in (*listed, *payload["measures"])))
+        db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       ((p, i, pounds, to_micro(pounds), int(pounds == BELOW_HUNDREDTH), *rest)
+                        for p, i, pounds, *rest in (*listed, *payload["measures"])))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        ((e["key"], e["label"], e["incidents"], int(e["listed"])) for e in payload["pollutant_index"]))
         meta = {"schema_version": payload["schema_version"], "consumer": payload["consumer"],
@@ -660,7 +733,7 @@ def build(root, output, window=None):
     manifest = {"consumer": CONSUMER, "data_version": version, "source_revision": payload["source_revision"],
                 "built_at": datetime.now(timezone.utc).isoformat(), "command": "python3 build_dashboard.py",
                 "invocation": sys.argv, "window": window, "inputs": payload["inputs"], "checks": checks,
-                "builder_sha256": sha(Path(__file__)), "template_sha256": sha(template), "api_sha256": sha(api),
+                "rounding": payload["rounding"], "builder_sha256": sha(Path(__file__)), "template_sha256": sha(template), "api_sha256": sha(api),
                 "pollutants_sha256": sha(POLLUTANT_FILE),
                 "database_sha256": sha(output / "incidents.db"),
                 "supplier_manifest_sha256": sha(root / "research/greg-contaminants-manifest.jsonl"),
@@ -669,6 +742,12 @@ def build(root, output, window=None):
                           ("review.json", encode(payload["reviews"])),
                           ("pollutant-report.json", encode(payload["pollutant_report"]))]:
         atomic_write(output / name, content)
+    r = payload["rounding"]
+    print(f"Rounding pound amounts to two decimals: {r.get('measure_amounts_changed', 0):,} of"
+          f" {r.get('measure_amounts', 0):,} stored pollutant amounts changed,"
+          f" {r.get('measure_amounts_under_hundredth', 0):,} of them filed above zero and now <0.01;"
+          f" {r.get('incident_totals_changed', 0):,} of {r.get('incident_totals', 0):,} incident totals changed,"
+          f" {r.get('incident_totals_under_hundredth', 0):,} of them now <0.01.", file=sys.stderr)
     report = payload["pollutant_report"]
     print("Spellings counted as each ranked pollutant (all filings): incidents, pounds", file=sys.stderr)
     for pollutant, spellings in report["ranked"].items():

@@ -41,7 +41,8 @@ function validDay(string $value): bool
  * Returns 'from' (incidents i, with measures m joined when a pollutant is chosen), 'geo' (date, facility, county and
  * search conditions), 'where' (geo plus the left-out rule: the base set), 'rows' (base incidents that have an amount
  * for the chosen pollutant), 'rule' and 'has_amount' (the left-out rule and the amount test on their own), 'join' (the
- * measures join, or ''), 'weight' and 'micro' (the amount as text and as micro-pounds), 'record' (the row JSON, with
+ * measures join, or ''), 'weight' and 'micro' (the amount as text and as micro-pounds), 'under' (1 when the amount
+ * is "<0.01": filed above zero, rounded to 0.00 and stored as 0), 'record' (the row JSON, with
  * an unlisted pollutant's measure added) and 'params' (named values for all of them). Fails with 400 on bad input.
  */
 function selection_sql(array $get): array
@@ -105,6 +106,7 @@ function selection_sql(array $get): array
     $where = implode(' AND ', $geo) . ' AND ' . $rule;
     $selection = ['from' => 'incidents i', 'geo' => implode(' AND ', $geo), 'where' => $where, 'rows' => $where,
                   'rule' => $rule, 'has_amount' => '1', 'join' => '', 'weight' => "json_extract(i.record, '$.total_pounds')", 'micro' => 'i.total_micro',
+                  'under' => 'i.total_under_hundredth',
                   'record' => 'i.record', 'pollutant' => null, 'params' => $params];
     $label = param($get, 'pollutant');
     if ($label !== '') {
@@ -121,6 +123,7 @@ function selection_sql(array $get): array
         $selection['rows'] = $where . ' AND m.pounds IS NOT NULL';
         $selection['weight'] = 'm.pounds';
         $selection['micro'] = 'm.micro';
+        $selection['under'] = 'm.under_hundredth';
         $selection['pollutant'] = ['key' => $found[0], 'label' => $label, 'listed' => (bool)$found[1]];
         if (!$found[1]) {
             // Records carry only the listed five; add this pollutant's measure under its label, as the old page did.
@@ -128,7 +131,8 @@ function selection_sql(array $get): array
             $selection['record'] = "CASE WHEN m.incident_id IS NULL THEN i.record ELSE json_set(i.record, '$.pollutants',"
                 . ' json((SELECT json_group_object(k, json(v)) FROM ('
                 . "SELECT key AS k, value AS v FROM json_each(i.record, '$.pollutants') UNION ALL SELECT :label,"
-                . " json_object('pounds', m.pounds, 'status', m.status, 'entry_count', m.entry_count,"
+                . " json_object('pounds', m.pounds, 'under_hundredth', json(CASE WHEN m.under_hundredth THEN 'true' ELSE 'false' END),"
+                . " 'status', m.status, 'entry_count', m.entry_count,"
                 . " 'reasons', json(m.reasons), 'source_rows', json(m.source_rows)))))) END";
         }
     }
@@ -171,28 +175,34 @@ function versioned_headers(string $type, float $ms): void
     header('Server-Timing: db;dur=' . number_format($ms, 1, '.', ''));
 }
 
-/** An exact micro-pound integer as decimal text with this many decimals (the amounts summed all have that many or fewer). */
-function micro_text(?int $micro, int $scale): ?string
+/**
+ * A summed amount as text: an exact micro-pound integer with this many decimals (0 to 2; every stored amount is whole
+ * hundredths of a pound), or "<0.01" when the sum is 0 only because it holds amounts filed above zero that rounded to 0.00.
+ */
+function pounds_text(?int $micro, int $scale, int $under): ?string
 {
     if ($micro === null) {
         return null;
     }
+    if ($micro === 0 && $under === 1) {
+        return '<0.01';
+    }
     $whole = (string)intdiv($micro, 1000000);
-    return $scale > 0 ? $whole . '.' . substr(str_pad((string)($micro % 1000000), 6, '0', STR_PAD_LEFT), 0, $scale) : $whole;
+    return $scale > 0 ? $whole . '.' . substr(str_pad((string)($micro % 1000000), 6, '0', STR_PAD_LEFT), 0, min($scale, 2)) : $whole;
 }
 
-/** SQL: how many decimals an amount in micro-pounds needs, at least one (every stored amount text has a decimal point). */
+/** SQL: how many decimals an all-pollutant total in micro-pounds needs, one or two (every stored total has a decimal point). */
 function micro_scale(string $micro): string
 {
-    return "CASE WHEN $micro IS NULL THEN NULL WHEN $micro % 100000 = 0 THEN 1 WHEN $micro % 10000 = 0 THEN 2 WHEN $micro % 1000 = 0 THEN 3"
-        . " WHEN $micro % 100 = 0 THEN 4 WHEN $micro % 10 = 0 THEN 5 ELSE 6 END";
+    return "CASE WHEN $micro IS NULL THEN NULL WHEN $micro % 100000 = 0 THEN 1 ELSE 2 END";
 }
 
 /**
  * The selection grouped by facility, like the old page's grouped(), already in order. Each group: rn, name, counties
  * (the counties' names), incidents, unknown (incidents without an amount), pounds (text or null), all_pounds (the
  * all-pollutant total of the same incidents), held (incidents whose amount is under review). The pounds are sums of
- * the integer micro columns, so exact. A facility whose amounts are all withheld is not listed, but its held incidents
+ * the integer micro columns, so exact sums of the stored two-decimal amounts ("<0.01" when the sum is 0 only because of
+ * amounts filed above zero that rounded to 0.00). A facility whose amounts are all withheld is not listed, but its held incidents
  * are counted in 'held'. Returns ['facilities' => [group...], 'held' => N, 'name' => fn(rn): the facility's name, which is
  * read only when asked for (the groups' own 'name' stays null)]. Only the first $need are put in name order.
  * A search is read once into a temporary table, as in list_response.
@@ -202,8 +212,8 @@ function facility_groups(array $get, array $s, string $sort, string $order, int 
     $params = $s['params'];
     if (isset($params[':q'])) {
         $GLOBALS['db']->exec('PRAGMA temp_store = MEMORY');
-        run('CREATE TEMP TABLE hits AS SELECT i.incident_id, i.eligible, i.iso, i.total_micro, i.facility_rn,'
-            . " i.facility_name, i.county FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}", $params);
+        run('CREATE TEMP TABLE hits AS SELECT i.incident_id, i.eligible, i.iso, i.total_micro, i.total_under_hundredth,'
+            . " i.facility_rn, i.facility_name, i.county FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}", $params);
         $from = "temp.hits i {$s['join']}";
         $rows = "{$s['rule']} AND {$s['has_amount']}";
         $base = $s['rule'];
@@ -213,20 +223,21 @@ function facility_groups(array $get, array $s, string $sort, string $order, int 
         $base = $s['where'];
     }
     $scale = $s['pollutant'] === null ? micro_scale('i.total_micro')
-        : "CASE WHEN instr(m.pounds, '.') = 0 THEN 0 ELSE length(m.pounds) - instr(m.pounds, '.') END";
+        : "CASE WHEN m.under_hundredth = 1 OR instr(m.pounds, '.') = 0 THEN 0 ELSE length(m.pounds) - instr(m.pounds, '.') END";
     // Grouped from the narrow covering index, which has no facility name: names are read below, only where they decide.
     $result = run("SELECT i.facility_rn AS rn, json_group_array(DISTINCT i.county) AS counties,"
                   . " COUNT(*) AS incidents, COUNT(*) - COUNT({$s['micro']}) AS unknown, SUM({$s['micro']}) AS micro,"
-                  . " MAX($scale) AS scale, SUM(i.total_micro) AS all_micro, MAX(" . micro_scale('i.total_micro')
-                  . ") AS all_scale FROM $from WHERE $rows GROUP BY i.facility_rn", $params);
+                  . " MAX($scale) AS scale, MAX({$s['under']}) AS under, SUM(i.total_micro) AS all_micro,"
+                  . ' MAX(' . micro_scale('i.total_micro') . ') AS all_scale, MAX(i.total_under_hundredth) AS all_under'
+                  . " FROM $from WHERE $rows GROUP BY i.facility_rn", $params);
     $groups = [];
     while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
         $counties = json_decode($row['counties'], true);
         sort($counties);
         $groups[$row['rn']] = ['rn' => $row['rn'], 'name' => null, 'counties' => $counties,
             'incidents' => $row['incidents'], 'unknown' => $row['unknown'], 'micro' => $row['micro'],
-            'pounds' => micro_text($row['micro'], (int)$row['scale']),
-            'all_pounds' => micro_text($row['all_micro'], (int)$row['all_scale']), 'held' => 0];
+            'pounds' => pounds_text($row['micro'], (int)$row['scale'], (int)$row['under']),
+            'all_pounds' => pounds_text($row['all_micro'], (int)$row['all_scale'], (int)$row['all_under']), 'held' => 0];
     }
     if ($s['pollutant'] !== null) {
         $held = run("SELECT i.facility_rn, COUNT(*) FROM $from WHERE $base AND m.status = 'review' GROUP BY i.facility_rn", $params);
