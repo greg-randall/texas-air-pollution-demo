@@ -470,19 +470,43 @@ CREATE TABLE incidents (
     incident_id INTEGER PRIMARY KEY,
     iso TEXT NOT NULL,
     facility_rn TEXT NOT NULL,
-    lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail
-    full TEXT NOT NULL    -- JSON record with every saved contaminant entry
+    county TEXT NOT NULL,
+    eligible INTEGER NOT NULL,  -- 1 when the record is in the default view
+    total_micro INTEGER,        -- all-pollutant pounds x 10^6; NULL when unknown
+    search_text TEXT NOT NULL,  -- lowercase names, RN and ID joined with newlines
+    record TEXT NOT NULL,       -- JSON record with detail, as the list endpoint sends it
+    lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail (retired in a later task)
+    full TEXT NOT NULL    -- JSON record with every saved contaminant entry (retired in a later task)
 );
+-- Task 4 queries: a date range, optionally eligible and one county, sorted by date or by total; one facility.
 CREATE INDEX incidents_iso ON incidents (iso);
-CREATE INDEX incidents_rn ON incidents (facility_rn);
+CREATE INDEX incidents_rn ON incidents (facility_rn, iso);
+CREATE INDEX incidents_county ON incidents (county, iso);
+CREATE INDEX incidents_eligible_total ON incidents (eligible, total_micro, incident_id);
+CREATE INDEX incidents_total ON incidents (total_micro, incident_id);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
-CREATE TABLE measures (  -- one row per incident and pollutant outside the listed five
-    pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, status TEXT NOT NULL,
+CREATE TABLE measures (  -- one row per incident and pollutant, the listed five included
+    pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, micro INTEGER, status TEXT NOT NULL,
     entry_count INTEGER NOT NULL, reasons TEXT NOT NULL, source_rows TEXT NOT NULL,
     PRIMARY KEY (pollutant, incident_id)
 ) WITHOUT ROWID;
+CREATE INDEX measures_pollutant_micro ON measures (pollutant, micro);
 CREATE TABLE pollutant_index (key TEXT PRIMARY KEY, label TEXT NOT NULL, incidents INTEGER NOT NULL, listed INTEGER NOT NULL);
 """
+
+
+def to_micro(value):
+    """Decimal pound text as an exact integer number of micro-pounds; None stays None; more than 6 decimals fails."""
+    if value is None:
+        return None
+    micro = Decimal(value) * 1000000
+    require(micro == micro.to_integral_value(), f"Amount {value} has more than 6 decimals")
+    return int(micro)
+
+
+def search_text(record):
+    fields = ("facility_name", "regulated_entity_name", "owner_name", "facility_rn", "incident_id")
+    return "\n".join(str(record[f]) for f in fields).lower()
 
 
 def lean(record):
@@ -499,10 +523,14 @@ def write_db(path, payload, version, checks):
     db = sqlite3.connect(temp)
     try:
         db.executescript(SCHEMA)
-        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?)",
-                       ((int(r["incident_id"]), r["iso"], r["facility_rn"], text(lean(r)), text(r))
+        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       ((int(r["incident_id"]), r["iso"], r["facility_rn"], r["county"], int(bool(r["default_eligible"])),
+                         to_micro(r["total_pounds"]), search_text(r), text(r), text(lean(r)), text(r))
                         for r in payload["incidents"]))
-        db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?)", payload["measures"])
+        listed = ((name, int(r["incident_id"]), m["pounds"], m["status"], m["entry_count"], text(m["reasons"]),
+                   text(m["source_rows"])) for r in payload["incidents"] for name, m in r["pollutants"].items())
+        db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       ((p, i, pounds, to_micro(pounds), *rest) for p, i, pounds, *rest in (*listed, *payload["measures"])))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        ((e["key"], e["label"], e["incidents"], int(e["listed"])) for e in payload["pollutant_index"]))
         meta = {"schema_version": payload["schema_version"], "consumer": payload["consumer"],
@@ -533,7 +561,7 @@ def boot_block(db_path, version):
     try:
         meta = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")}
         titles = {}
-        for county, title in db.execute("SELECT DISTINCT json_extract(lean, '$.county'), json_extract(lean, '$.county_title')"
+        for county, title in db.execute("SELECT DISTINCT county, json_extract(record, '$.county_title')"
                                         " FROM incidents"):
             titles[county] = title
         listed_counts = dict(db.execute("SELECT label, incidents FROM pollutant_index WHERE listed = 1"))

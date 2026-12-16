@@ -40,8 +40,9 @@ class BootTests(unittest.TestCase):
         db = sqlite3.connect(path)
         db.executescript(builder.SCHEMA)
         for i, (county, title) in enumerate([("ZAVALA", "Zavala"), ("BEXAR", "Bexar"), ("BEXAR", "Bexar")]):
-            db.execute("INSERT INTO incidents VALUES (?, ?, ?, ?, ?)",
-                       (i, "2024-01-01", "RN1", json.dumps({"county": county, "county_title": title}), "{}"))
+            db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, eligible, search_text, lean, full, record) "
+                       "VALUES (?, ?, ?, ?, 1, '', '{}', '{}', ?)",
+                       (i, "2024-01-01", "RN1", county, json.dumps({"county_title": title})))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
         meta = {"window": {"start": "2003-02-01", "end": "2026-08-31"}, "checks": {"incidents": 3, "default_incidents": 2, "x": 1},
@@ -169,11 +170,52 @@ class PollutantTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_to_micro_is_exact_and_rejects_more_than_six_decimals(self):
+        self.assertEqual(builder.to_micro("1888431.00"), 1888431000000)
+        self.assertEqual(builder.to_micro("0.000001"), 1)
+        self.assertEqual(builder.to_micro("5"), 5000000)
+        self.assertIsNone(builder.to_micro(None))
+        with self.assertRaises(ValueError):
+            builder.to_micro("0.0000001")
+
+    def test_columns_and_one_measures_table_hold_exact_integers(self):
+        def record(n, rn, total, eligible, benzene):
+            return {"incident_id": str(n), "iso": f"2024-01-0{n}T03:04:00", "facility_rn": rn, "county": "BEXAR",
+                    "facility_name": "Acme Plant", "regulated_entity_name": "ACME", "owner_name": "Owner CO",
+                    "total_pounds": total, "default_eligible": eligible, "chemicals_detail": "x", "source_entries": [],
+                    "pollutants": {"Benzene": {"pounds": benzene, "status": "reviewed" if benzene else "review",
+                                               "entry_count": 2, "reasons": [] if benzene else ["why"],
+                                               "source_rows": [3, 4], "delivered_entries": [], "repeated_points": []}}}
+        payload = {"schema_version": 1, "consumer": "c", "window": builder.DEFAULT_WINDOW, "source_revision": "r",
+                   "inputs": {}, "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
+                   "incidents": [record(1, "RN1", "10.25", True, "0.1"), record(2, "RN2", None, False, None)],
+                   "measures": [("toluene", 1, "2.5", "reviewed", 1, "[]", "[4]"),
+                                ("toluene", 2, None, "review", 0, '["x"]', "[]")],
+                   "pollutant_index": []}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "incidents.db"
+            builder.write_db(path, payload, "v1", {"result": "passed"})
+            db = sqlite3.connect(path)
+            rows = db.execute("SELECT incident_id, county, eligible, total_micro, search_text, record"
+                              " FROM incidents ORDER BY 1").fetchall()
+            benzene = db.execute("SELECT incident_id, pounds, micro, status, entry_count, reasons, source_rows FROM measures"
+                                 " WHERE pollutant = 'Benzene' ORDER BY 1").fetchall()
+            total = db.execute("SELECT SUM(micro) FROM measures WHERE pollutant = 'toluene'").fetchone()[0]
+            indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertEqual(rows[0][1:5], ("BEXAR", 1, 10250000, "acme plant\nacme\nowner co\nrn1\n1"))
+        self.assertEqual(rows[1][1:4], ("BEXAR", 0, None))
+        self.assertIn("source_entries", json.loads(rows[0][5]))
+        self.assertEqual(benzene, [(1, "0.1", 100000, "reviewed", 2, "[]", "[3,4]"),
+                                   (2, None, None, "review", 2, '["why"]', "[3,4]")])
+        self.assertEqual(total, 2500000)  # exactly 2.5 pounds in micro-pounds
+        self.assertTrue({"measures_pollutant_micro", "incidents_county", "incidents_rn"} <= indexes)
+
     def test_list_records_leave_out_entry_detail_but_full_records_keep_it(self):
-        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x",
+        record = {"incident_id": "7", "iso": "2024-01-02T03:04:00", "facility_rn": "RN1", "chemicals_detail": "x", "county": "BEXAR",
+                  "facility_name": "A", "regulated_entity_name": "A", "owner_name": "A", "total_pounds": None, "default_eligible": True,
                   "source_entries": [{"contaminant": "Benzene"}],
                   "pollutants": {"Benzene": {"pounds": "1", "delivered_entries": [1], "repeated_points": [],
-                                             "source_rows": [3]}}}
+                                             "source_rows": [3], "status": "reviewed", "entry_count": 1, "reasons": []}}}
         payload = {"schema_version": 1, "consumer": "c", "window": builder.DEFAULT_WINDOW, "source_revision": "r",
                    "inputs": {}, "incidents": [record], "reviews": [], "row_reference": "x", "pollutants": ["Benzene"],
                    "measures": [("toluene", 7, "2.5", "reviewed", 1, "[]", "[4]")],
@@ -187,10 +229,10 @@ class DatabaseTests(unittest.TestCase):
             measure = db.execute("SELECT pollutant, incident_id, pounds, status FROM measures").fetchall()
             index = db.execute("SELECT key, label, incidents, listed FROM pollutant_index").fetchall()
         self.assertNotIn("source_entries", json.loads(lean))
-        self.assertEqual(json.loads(lean)["pollutants"]["Benzene"], {"pounds": "1", "source_rows": [3]})
+        self.assertEqual(json.loads(lean)["pollutants"]["Benzene"], {"pounds": "1", "source_rows": [3], "status": "reviewed", "entry_count": 1, "reasons": []})
         self.assertEqual(json.loads(full)["source_entries"], [{"contaminant": "Benzene"}])
         self.assertEqual(window, builder.DEFAULT_WINDOW)
-        self.assertEqual(measure, [("toluene", 7, "2.5", "reviewed")])
+        self.assertEqual(measure, [("Benzene", 7, "1", "reviewed"), ("toluene", 7, "2.5", "reviewed")])
         self.assertEqual(index, [("toluene", "Toluene", 1, 0)])
 
 
