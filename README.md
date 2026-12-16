@@ -8,23 +8,31 @@ Data source: Greg Randall’s compilation of TCEQ incident filings, source revis
 
 Input hashes, source revision, coverage and producing command are recorded in source-manifest.json. Source row references travel inside the page and its CSV exports. This period and the inclusion rules differ from the Environment Texas Research & Policy Center study.
 
-## Rebuild
+## Rebuild and run
 
-The build needs Python 3 and nothing outside the standard library.
+The build needs Python 3 and nothing outside the standard library. Serving needs PHP 8 with the `sqlite3` extension.
 
 ```bash
-python3 test_dashboard.py                   # unit tests
-python3 test_dashboard.py --source-root .   # checks against the saved inputs
-python3 build_dashboard.py                  # writes build/index.html
+python3 test_dashboard.py                    # unit tests
+python3 test_dashboard.py --source-root .    # checks against the saved inputs
+python3 fetch_sources.py                    # pull the newest public data and record its commit
+python3 build_dashboard.py                   # writes build/ (index.html, api.php, incidents.db, manifests)
+python3 build_dashboard.py --page-only        # after editing only dashboard.html or api.php; skips the database (seconds)
+python3 build_dashboard.py --start 2024-01-01 --end 2024-12-31   # a narrower window (default: all data)
+php -S localhost:8000 -t build               # then open http://localhost:8000/
 ```
 
-The build reproduces the published `index.html`, `review.json` and `data-checks.json` byte for byte. `build_dashboard.py` and the `dashboard.html` template hash to the `builder_sha256` and `template_sha256` values in `source-manifest.json`. `validate()` in the builder checks expected counts and known incidents, and the build stops if any check fails, so a newer export needs those expectations updated first.
+`build/incidents.db` holds one row per incident in the build window. `api.php` serves it: `?meta=1` for snapshot metadata, `?start=&end=` for the incident list, `?id=` for one incident with every saved contaminant entry. The page fetches from it, and its From and To dates narrow the window within what was built. `--start` defaults to `earliest` and `--end` to `latest`, so the build covers all the data and a fresh fetch extends it. The page opens on the latest three years; its From and To inputs widen that. The known-incident checks in `validate()` were reviewed for Sep 2023 to Aug 2026 at revision d7ce996 and only run for exactly that window and revision; anything else gets generic checks, and the revision actually used is recorded in `source-manifest.json`.
 
-The builder reads these inputs:
+`build_dashboard.py`, `dashboard.html` and `api.php` hash to the values in `source-manifest.json`. The builder derives each incident's all-pollutant pounds and chemical list from the contaminant entries, so no separate export file is needed.
+
+`pollutants.json` lists the pollutants the page can rank and the exact spellings that count toward each, matched case-insensitively. An initial-only incident counts as final once 14 days have passed since its event ended, measured against the newest date in the data, because TCEQ treats an initial report as the final one when none is filed; recent initial filings stay out of the default list. Other substances stay in each incident's saved entries. Their spelling variants are merged using the public compilation's conservative alias list (`contaminant_aliases_conservative.yaml`), fetched at the same commit as the data and checked against the manifest; the builder reads it with PyYAML. The listed pollutants never take spellings from that list: any it files under one of them that `pollutants.json` does not count are printed by the build and recorded in `source-manifest.json` for a decision. Each build writes `build/pollutant-report.json` showing what every spelling contributed and every unranked pollutant by incidents and pounds, and prints the top ten unranked, so a pollutant left out is visible. To rank another pollutant, add it to the file.
+
+`build_dashboard.py` runs `fetch_sources.py` first on every build (skip it with `--no-fetch`; `--page-only` never fetches). It resolves the head of the public compilation's main branch to a commit and, for each of these four files (three data ZIPs and the alias list), compares the saved copy with the remote one by git blob hash. Unchanged files are kept and only re-pointed at the new commit; changed ones are downloaded. The commit, size and sha256 go in the manifest. If GitHub cannot be reached the build stops and tells you; `--no-fetch` builds from the saved files. The builder refuses to run if the files differ from the manifest or come from different commits. Inputs, as last fetched:
 
 | File | Origin |
 | --- | --- |
-| `research/greg-master-index.zip` | `output/eer_master_all.csv.zip` in Greg's repository at revision d7ce996 |
-| `research/greg-incident-contaminants.zip` | `output/incident_contaminants.csv.zip` at the same revision |
-| `research/greg-contaminants-manifest.jsonl` | URL, size, sha256 and retrieval time of each file downloaded from that revision on December 10, 2026 |
-| `research/mail/texas_releases_2023-09_to_2026-08.csv` | Not included. Greg's export of the 5,865 incidents, sent by email on December 10, 2026, is not in his repository; ask him for it and save it at this path. Its sha256, `8ecabba16065e5b989d32b2661b7d86f134b2b3560518f6db0fec3c4c8a7fcc5`, is recorded in `source-manifest.json`. |
+| `research/greg-incidents.zip` | `output/incidents.csv.zip` |
+| `research/greg-master-index.zip` | `output/eer_master_all.csv.zip` |
+| `research/greg-incident-contaminants.zip` | `output/incident_contaminants.csv.zip` |
+| `research/greg-contaminants-manifest.jsonl` | URL, size, sha256 and retrieval time of each downloaded file |
