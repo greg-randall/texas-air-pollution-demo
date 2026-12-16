@@ -36,8 +36,9 @@ function validDay(string $value): bool
  * The incidents a request selects, as SQL: the same rules as the old page's geography() and selection().
  * Returns 'from' (incidents i, with measures m joined when a pollutant is chosen), 'geo' (date, facility, county and
  * search conditions), 'where' (geo plus the left-out rule: the base set), 'rows' (base incidents that have an amount
- * for the chosen pollutant), 'weight' and 'micro' (the amount as text and as micro-pounds), 'record' (the row JSON,
- * with an unlisted pollutant's measure added) and 'params' (named values for all of them). Fails with 400 on bad input.
+ * for the chosen pollutant), 'rule' and 'has_amount' (the left-out rule and the amount test on their own), 'join' (the
+ * measures join, or ''), 'weight' and 'micro' (the amount as text and as micro-pounds), 'record' (the row JSON, with
+ * an unlisted pollutant's measure added) and 'params' (named values for all of them). Fails with 400 on bad input.
  */
 function selection_sql(array $get): array
 {
@@ -85,7 +86,7 @@ function selection_sql(array $get): array
     }
     $where = implode(' AND ', $geo) . ' AND ' . $rule;
     $selection = ['from' => 'incidents i', 'geo' => implode(' AND ', $geo), 'where' => $where, 'rows' => $where,
-                  'weight' => "json_extract(i.record, '$.total_pounds')", 'micro' => 'i.total_micro',
+                  'rule' => $rule, 'has_amount' => '1', 'join' => '', 'weight' => "json_extract(i.record, '$.total_pounds')", 'micro' => 'i.total_micro',
                   'record' => 'i.record', 'pollutant' => null, 'params' => $params];
     $label = param($get, 'pollutant');
     if ($label !== '') {
@@ -96,7 +97,9 @@ function selection_sql(array $get): array
             fail(400, 'pollutant must be a pollutant label');
         }
         $selection['params'][':pkey'] = $found[0];
-        $selection['from'] = 'incidents i LEFT JOIN measures m ON m.pollutant = :pkey AND m.incident_id = i.incident_id';
+        $selection['join'] = 'LEFT JOIN measures m ON m.pollutant = :pkey AND m.incident_id = i.incident_id';
+        $selection['from'] = 'incidents i ' . $selection['join'];
+        $selection['has_amount'] = 'm.pounds IS NOT NULL';
         $selection['rows'] = $where . ' AND m.pounds IS NOT NULL';
         $selection['weight'] = 'm.pounds';
         $selection['micro'] = 'm.micro';
@@ -158,28 +161,52 @@ function list_response(array $get): never
     $s = selection_sql($get);
     $params = $s['params'];
 
-    if ($s['pollutant'] === null) {
-        $base = (int)run("SELECT COUNT(*) FROM {$s['from']} WHERE {$s['where']}", $params)->fetchArray(SQLITE3_NUM)[0];
-        $total = $base;
-        $held = 0;
-    } else {
-        [$base, $total, $held] = array_map('intval', run(
-            "SELECT COUNT(*), COUNT(m.pounds), COUNT(CASE WHEN m.status = 'review' THEN 1 END)"
-            . " FROM {$s['from']} WHERE {$s['where']}", $params)->fetchArray(SQLITE3_NUM));
-    }
-
     // Unknown amounts are NULL, which SQLite sorts smallest: last when descending, first when ascending.
-    // The inner query picks the page's IDs from an index; only those rows' records are read.
     $direction = $order === 'asc' ? 'ASC' : 'DESC';
     $orderBy = ($sort === 'date' ? "i.iso $direction" : "{$s['micro']} $direction") . ", i.incident_id $direction";
-    $rows = run("SELECT json_set({$s['record']}, '$.weight', {$s['weight']})"
-                . " FROM (SELECT i.incident_id AS id FROM {$s['from']} WHERE {$s['rows']}"
-                . " ORDER BY $orderBy LIMIT :limit OFFSET :offset) AS page, {$s['from']}"
-                . " WHERE i.incident_id = page.id ORDER BY $orderBy",
-                $params + [':limit' => (int)$limit, ':offset' => (int)$offset]);
+    $counts = $s['pollutant'] === null ? 'COUNT(*), COUNT(*), 0'
+        : "COUNT(*), COUNT(m.pounds), COUNT(CASE WHEN m.status = 'review' THEN 1 END)";
+    $page = [':limit' => (int)$limit, ':offset' => (int)$offset];
+    $suggest = isset($params[':q']) && param($get, 'facility') === '';
+    if (isset($params[':q'])) {
+        // A search tests search_text on every incident in the range, so it is done once: the matching rows go into a
+        // temporary table in memory (the database file stays read-only), and the counts, the page's IDs and the
+        // suggestions all come from it. It is aliased i, so the rules read the same. A MATERIALIZED CTE would say
+        // this in one statement, but SQLite 3.37 still ran it once per subquery. "eligible IN (0, 1)" matches every
+        // row and lets the search index seek the date range.
+        $GLOBALS['db']->exec('PRAGMA temp_store = MEMORY');
+        run('CREATE TEMP TABLE hits AS SELECT i.incident_id, i.eligible, i.iso, i.total_micro, i.facility_rn,'
+            . " i.facility_name FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}", $params);
+        $one = run("SELECT (SELECT json_array($counts) FROM temp.hits i {$s['join']} WHERE {$s['rule']}),"
+                   . " (SELECT json_group_array(id) FROM (SELECT i.incident_id AS id FROM temp.hits i {$s['join']}"
+                   . " WHERE {$s['rule']} AND {$s['has_amount']} ORDER BY $orderBy LIMIT :limit OFFSET :offset)),"
+                   // Each facility's name from its first incident in the range, like the page's facility list.
+                   . ($suggest ? " (SELECT json_group_array(json_array(rn, name)) FROM (SELECT rn, name FROM ("
+                       . 'SELECT i.facility_rn AS rn, i.facility_name AS name,'
+                       . ' ROW_NUMBER() OVER (PARTITION BY i.facility_rn ORDER BY i.iso, i.incident_id) AS n'
+                       . ' FROM temp.hits i) WHERE n = 1 ORDER BY name, rn LIMIT 6))' : " '[]'"),
+                   $params + $page)->fetchArray(SQLITE3_NUM);
+        [$base, $total, $held] = json_decode($one[0], true);
+        $ids = $one[1];
+        $named = json_decode($one[2], true);
+    } else {
+        [$base, $total, $held] = array_map('intval', run("SELECT $counts FROM {$s['from']} WHERE {$s['where']}", $params)
+            ->fetchArray(SQLITE3_NUM));
+        // The page's IDs come from an index; only those rows' records are read below.
+        $ids = run("SELECT json_group_array(id) FROM (SELECT i.incident_id AS id FROM {$s['from']} WHERE {$s['rows']}"
+                   . " ORDER BY $orderBy LIMIT :limit OFFSET :offset)", $params + $page)->fetchArray(SQLITE3_NUM)[0];
+        $named = [];
+    }
+    $rows = run("SELECT json_set({$s['record']}, '$.weight', {$s['weight']}) FROM {$s['from']}"
+                . " WHERE i.incident_id IN (SELECT value FROM json_each(:ids)) ORDER BY $orderBy",
+                $params + [':ids' => $ids]);
     $incidents = [];
     while ($row = $rows->fetchArray(SQLITE3_NUM)) {
         $incidents[] = $row[0];
+    }
+    $suggestions = [];
+    foreach ($named as [$rn, $name]) {
+        $suggestions[] = ['rn' => $rn, 'name' => $name];
     }
 
     // The facility's titles come from its first incident in the date range, as the old page took them.
@@ -195,19 +222,6 @@ function list_response(array $get): never
         }
     }
 
-    // Facilities whose incidents match the search (ignoring the left-out rule, as the page did), by name.
-    $suggestions = [];
-    if (isset($params[':q']) && param($get, 'facility') === '') {
-        // Each facility's name from its first incident in the range, like the page's facility list; "eligible IN (0, 1)"
-        // matches every row and lets the search index seek the date range.
-        $found = run('SELECT rn, name FROM (SELECT i.facility_rn AS rn, i.facility_name AS name,'
-                     . ' ROW_NUMBER() OVER (PARTITION BY i.facility_rn ORDER BY i.iso, i.incident_id) AS n'
-                     . " FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}) WHERE n = 1 ORDER BY name, rn LIMIT 6",
-                     $params);
-        while ($row = $found->fetchArray(SQLITE3_NUM)) {
-            $suggestions[] = ['rn' => $row[0], 'name' => $row[1]];
-        }
-    }
     $ms = (hrtime(true) - $began) / 1e6;
 
     $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
