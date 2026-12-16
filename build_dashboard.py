@@ -471,6 +471,7 @@ CREATE TABLE incidents (
     iso TEXT NOT NULL,
     facility_rn TEXT NOT NULL,
     county TEXT NOT NULL,
+    facility_name TEXT NOT NULL,  -- as the record's facility_name, for suggestions sorted by name
     eligible INTEGER NOT NULL,  -- 1 when the record is in the default view
     total_micro INTEGER,        -- all-pollutant pounds x 10^6; NULL when unknown
     search_text TEXT NOT NULL,  -- lowercase names, RN and ID joined with newlines
@@ -478,12 +479,16 @@ CREATE TABLE incidents (
     lean TEXT NOT NULL,   -- JSON record for lists, without per-entry detail (retired in a later task)
     full TEXT NOT NULL    -- JSON record with every saved contaminant entry (retired in a later task)
 );
--- Task 4 queries: a date range, optionally eligible and one county, sorted by date or by total; one facility.
-CREATE INDEX incidents_iso ON incidents (iso);
-CREATE INDEX incidents_rn ON incidents (facility_rn, iso);
-CREATE INDEX incidents_county ON incidents (county, iso);
-CREATE INDEX incidents_eligible_total ON incidents (eligible, total_micro, incident_id);
-CREATE INDEX incidents_total ON incidents (total_micro, incident_id);
+-- api.php lists, counts and sorts from these covering indexes and reads the record only for the rows on the page:
+-- reading table rows to test iso or eligible was 30 s for one month on the local drive (see the Task 4 commit).
+-- incidents_search is partial so that only queries that say "search_text IS NOT NULL" (every search) can use it;
+-- the others keep to the narrower incidents_list, which is about a third of the size to scan.
+CREATE INDEX incidents_iso ON incidents (iso);  -- the old start/end list (retired in a later task)
+CREATE INDEX incidents_list ON incidents (eligible, iso, total_micro, county, facility_rn);
+CREATE INDEX incidents_search ON incidents (eligible, iso, total_micro, county, facility_rn, search_text, facility_name)
+    WHERE search_text IS NOT NULL;
+CREATE INDEX incidents_rn ON incidents (facility_rn, eligible, iso, total_micro);
+CREATE INDEX incidents_county ON incidents (county, eligible, iso, total_micro);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE measures (  -- one row per incident and pollutant, the listed five included
     pollutant TEXT NOT NULL, incident_id INTEGER NOT NULL, pounds TEXT, micro INTEGER, status TEXT NOT NULL,
@@ -523,8 +528,9 @@ def write_db(path, payload, version, checks):
     db = sqlite3.connect(temp)
     try:
         db.executescript(SCHEMA)
-        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       ((int(r["incident_id"]), r["iso"], r["facility_rn"], r["county"], int(bool(r["default_eligible"])),
+        db.executemany("INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       ((int(r["incident_id"]), r["iso"], r["facility_rn"], r["county"], r["facility_name"],
+                         int(bool(r["default_eligible"])),
                          to_micro(r["total_pounds"]), search_text(r), text(r), text(lean(r)), text(r))
                         for r in payload["incidents"]))
         listed = ((name, int(r["incident_id"]), m["pounds"], m["status"], m["entry_count"], text(m["reasons"]),

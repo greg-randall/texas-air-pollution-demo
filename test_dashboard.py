@@ -40,8 +40,8 @@ class BootTests(unittest.TestCase):
         db = sqlite3.connect(path)
         db.executescript(builder.SCHEMA)
         for i, (county, title) in enumerate([("ZAVALA", "Zavala"), ("BEXAR", "Bexar"), ("BEXAR", "Bexar")]):
-            db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, eligible, search_text, lean, full, record) "
-                       "VALUES (?, ?, ?, ?, 1, '', '{}', '{}', ?)",
+            db.execute("INSERT INTO incidents (incident_id, iso, facility_rn, county, facility_name, eligible, search_text, lean,"
+                       " full, record) VALUES (?, ?, ?, ?, 'A', 1, '', '{}', '{}', ?)",
                        (i, "2024-01-01", "RN1", county, json.dumps({"county_title": title})))
         db.executemany("INSERT INTO pollutant_index VALUES (?, ?, ?, ?)",
                        [("Benzene", "Benzene", 7, 1), ("toluene", "Toluene", 9, 0), ("xylene", "Xylene", 9, 0)])
