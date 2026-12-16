@@ -43,7 +43,8 @@ INCIDENTS = [
     record(102, ACME, "Acme Plant", "BEXAR", "2024-01-15T23:59:00", True, "100", "review"),
     record(103, BETA, "Beta 100% Works_Co", "ZAVALA", "2024-01-10T12:00:00", True, None),
     record(104, BETA, "Beta 100% Works_Co", "ZAVALA", "2024-01-12T12:00:00", False, "50"),
-    record(105, ACME, "Acme Plant", "BEXAR", "2024-01-20T06:00:00", True, "0.25", "0.5"),
+    record(105, ACME, "Acme Plant", "BEXAR", "2024-01-20T06:00:00", True, "0.25", "0.5",
+           cause="An explosion at tank 7 led to a fatality."),
     # Outside the window the other tests use; its text cells begin like spreadsheet formulas.
     record(106, "RN300000003", "=SUM(A1)", "KARNES", "2023-06-05T10:00:00", True, "1.50", None, owner_name="-cmd",
            cause="+cause", region="-12", event_type="@x", event_start="\tTab", event_end='say "hi"',
@@ -140,6 +141,21 @@ class ListEndpointTests(unittest.TestCase):
         body = self.listing(start="2024-01-01", end="2024-01-15", sort="date", order="asc")
         self.assertEqual(self.ids(body), ["101", "103", "102"])  # 102 starts at 23:59 on the end day
         self.assertEqual(self.ids(self.listing(start="2024-01-16", end="2024-01-20", sort="date")), ["105"])
+
+    def test_search_finds_words_in_the_explanation(self):
+        # The start of a word matches, any case, every word needed, in any order.
+        for q in ("explosion", "FATAL", "tank explos", "fatality, explosion."):
+            body = self.listing(q=q)
+            self.assertEqual((self.ids(body), body["total"]), (["105"], 1), q)
+            self.assertEqual(body["suggestions"], [], q)  # suggestions are for facility and operator names only
+        for q in ("plosion", "explosion wombat", "explosion%", "\"explosion\" OR"):
+            self.assertEqual(self.ids(self.listing(q=q)), [], q)
+        # A name match still suggests its facility, and the facilities view and the CSV search the same way.
+        self.assertEqual([x["rn"] for x in self.listing(q="acme")["suggestions"]], [ACME])
+        self.assertEqual([x["rn"] for x in self.facilities(q="explosion")["facilities"]], [ACME])
+        url = f"http://127.0.0.1:{self.port}/api.php?" + urllib.parse.urlencode({"v": V, "format": "csv", "q": "fatality"})
+        with urllib.request.urlopen(url, timeout=10) as res:
+            self.assertEqual(res.read().decode("utf-8-sig").count("tank 7"), 1)
 
     def test_search_matches_percent_and_underscore_literally(self):
         for q in ("0%", "_", "  100% WORKS_CO "):

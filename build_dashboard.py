@@ -591,6 +591,7 @@ CREATE INDEX incidents_search ON incidents (eligible, iso, total_micro, county, 
     total_under_hundredth) WHERE search_text IS NOT NULL;
 CREATE INDEX incidents_rn ON incidents (facility_rn, eligible, iso, total_micro, total_under_hundredth);
 CREATE INDEX incidents_county ON incidents (county, eligible, iso, total_micro, total_under_hundredth);
+CREATE VIRTUAL TABLE cause_words USING fts5(cause, content='');  -- words of the explanation; rowid = incident_id
 CREATE TABLE counties (county TEXT PRIMARY KEY, title TEXT NOT NULL);  -- as filed, and the title the page shows and sends
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE measures (  -- one row per incident and pollutant, the listed five included
@@ -654,6 +655,9 @@ def _write_db(temp, payload, version, checks):
                          int(r["total_pounds"] == BELOW_HUNDREDTH), search_text(r), text(r))
                         for r in payload["incidents"]))
         db.executemany("INSERT INTO counties VALUES (?, ?)", county_titles(r["county"] for r in payload["incidents"]))
+        db.executemany("INSERT INTO cause_words (rowid, cause) VALUES (?, ?)",
+                       ((int(r["incident_id"]), r.get("cause") or "") for r in payload["incidents"]))
+        db.execute("INSERT INTO cause_words (cause_words) VALUES ('optimize')")
         listed = ((name, int(r["incident_id"]), m["pounds"], m["status"], m["entry_count"], text(m["reasons"]),
                    text(m["source_rows"])) for r in payload["incidents"] for name, m in r["pollutants"].items())
         db.executemany("INSERT INTO measures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

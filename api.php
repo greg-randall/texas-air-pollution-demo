@@ -91,8 +91,15 @@ function selection_sql(array $get): array
     $q = mb_strtolower(preg_replace('/^[\s\p{Z}\x{FEFF}]+|[\s\p{Z}\x{FEFF}]+$/u', '', param($get, 'q')) ?? '', 'UTF-8');
     if ($q !== '') {
         // "search_text IS NOT NULL" is always true; it lets SQLite use the partial index that holds search_text.
-        $geo[] = 'i.search_text IS NOT NULL AND instr(i.search_text, :q) > 0';
+        $match = 'instr(i.search_text, :q) > 0';
         $params[':q'] = $q;
+        // Words also search the operator's explanation: each must start a word there, so "fatal" finds "fatality".
+        // A search with other punctuation (%, _) stays a literal name search. Quoted words carry no FTS5 syntax.
+        if (preg_match('/^[\p{L}\p{M}\p{N}\s\p{Z}\'\x{2019}.,-]+$/u', $q) && preg_match_all('/[\p{L}\p{M}\p{N}]+/u', $q, $found)) {
+            $match = "($match OR i.incident_id IN (SELECT rowid FROM cause_words WHERE cause_words MATCH :words))";
+            $params[':words'] = '"' . implode('"* "', $found[0]) . '"*';
+        }
+        $geo[] = 'i.search_text IS NOT NULL AND ' . $match;
     }
     $leftOut = param($get, 'left_out');
     if (!in_array($leftOut, ['', '0', '1'], true)) {
@@ -484,7 +491,8 @@ function list_response(array $get): never
         // row and lets the search index seek the date range.
         $GLOBALS['db']->exec('PRAGMA temp_store = MEMORY');
         run('CREATE TEMP TABLE hits AS SELECT i.incident_id, i.eligible, i.iso, i.total_micro, i.facility_rn,'
-            . " i.facility_name FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}", $params);
+            . " i.facility_name, instr(i.search_text, :q) > 0 AS named"
+            . " FROM incidents i WHERE i.eligible IN (0, 1) AND {$s['geo']}", $params);
         $one = run("SELECT (SELECT json_array($counts) FROM temp.hits i {$s['join']} WHERE {$s['rule']}),"
                    . " (SELECT json_group_array(id) FROM (SELECT i.incident_id AS id FROM temp.hits i {$s['join']}"
                    . " WHERE {$s['rule']} AND {$s['has_amount']} ORDER BY $orderBy LIMIT :limit OFFSET :offset)),"
@@ -492,7 +500,7 @@ function list_response(array $get): never
                    . ($suggest ? " (SELECT json_group_array(json_array(rn, name)) FROM (SELECT rn, name FROM ("
                        . 'SELECT i.facility_rn AS rn, i.facility_name AS name,'
                        . ' ROW_NUMBER() OVER (PARTITION BY i.facility_rn ORDER BY i.iso, i.incident_id) AS n'
-                       . ' FROM temp.hits i) WHERE n = 1 ORDER BY name, rn LIMIT 6))' : " '[]'"),
+                       . ' FROM temp.hits i WHERE i.named) WHERE n = 1 ORDER BY name, rn LIMIT 6))' : " '[]'"),
                    $params + $page)->fetchArray(SQLITE3_NUM);
         [$base, $total, $held] = json_decode($one[0], true);
         $ids = $one[1];
