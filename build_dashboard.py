@@ -821,6 +821,7 @@ def build(root, output, window=None):
         print(f"  {x['incidents']:>5} incidents  {x['pounds']:>14} lb  {x['name']}", file=sys.stderr)
     stamp_page(template, output / "index.html", boot)
     shutil.copyfile(api, output / "api.php")
+    shutil.copyfile(api.with_name("preview.png"), output / "preview.png")
     print(json.dumps({"page": str(output / "index.html"), "database": str(output / "incidents.db"),
                       "data_version": version, "checks": checks}, indent=2))
     return payload, manifest
@@ -838,6 +839,7 @@ def refresh_page(output):
     write_pollutant_file(output, output / "incidents.db", v)
     stamp_page(template, output / "index.html", boot_block(output / "incidents.db", manifest["data_version"], v))
     shutil.copyfile(api, output / "api.php")
+    shutil.copyfile(api.with_name("preview.png"), output / "preview.png")
     manifest.update({"template_sha256": sha(template), "api_sha256": sha(api),
                      "page_refreshed_at": datetime.now(timezone.utc).isoformat()})
     atomic_write(manifest_path, encode(manifest))
