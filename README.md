@@ -1,12 +1,12 @@
 # Texas air pollution events
 
-Static research demo covering incident start dates February 1, 2003 through August 31, 2026.
+Research demo covering incidents that started on or after February 1, 2003, up to the newest in the data.
 
-The page contains 103,388 reported incidents, including saved operator explanations and contaminant entries. Use Texas statewide for incident rankings and Facilities & refineries to find a facility. Quantities are operator estimates of mass, not health risk. Five conflicting pollutant amounts remain withheld; see review.json.
+The page shows reported incidents, including saved operator explanations and contaminant entries. Use Texas statewide for incident rankings and Facilities & refineries to find a facility. Quantities are operator estimates of mass, not health risk. Pollutant amounts that conflict in the filings are withheld; see review.json.
 
-Data source: Greg Randall’s compilation of TCEQ incident filings, source revision d7ce9965c7d0a5039b139328898348cc55bd5db9: https://github.com/greg-randall/tceq-air-quality-events
+Data source: Greg Randall’s compilation of TCEQ incident filings: https://github.com/greg-randall/tceq-air-quality-events
 
-Input hashes, source revision, coverage and producing command are recorded in source-manifest.json. Source row references travel inside the page and its CSV exports. This period and the inclusion rules differ from the Environment Texas Research & Policy Center study.
+Each build records the source revision, input hashes, coverage (date range and counts) and producing command in source-manifest.json, and the page's footer shows the revision. Source row references travel inside the page and its CSV exports. This period and the inclusion rules differ from the Environment Texas Research & Policy Center study.
 
 ## Rebuild and run
 
