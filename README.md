@@ -46,37 +46,31 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 A missing `v` or an unknown parameter is refused before the database is opened, with `Cache-Control: no-store`. This includes the retired `?id=`, `?meta=1` and `?pollutants=1`. Dates must be real days from 1900 to 2999.
 
-**List incidents**
+Examples:
 
 ```
-api.php?v=V
-  &start= &end= &county= &facility= &q= &pollutant= &left_out=
-  &sort=date|pounds &order=asc|desc &offset= &limit=
+Harris County's 10 largest incidents in 2023
+api.php?v=1a2b3c4d&county=harris&start=2023-01-01&end=2023-12-31&limit=10
+
+Incidents mentioning "explosion", newest first
+api.php?v=1a2b3c4d&q=explosion&sort=date
+
+Harris County facilities with the most incidents
+api.php?v=1a2b3c4d&view=facilities&county=harris&sort=count&limit=10
+
+Every Benzene incident in Harris County, as a CSV
+api.php?v=1a2b3c4d&county=harris&pollutant=Benzene&format=csv
 ```
 
-One page of incidents (`limit` 1 to 200, default 30) as `{incidents, total, base, held, facility, suggestions}`. Each incident is its full record plus `weight`, the amount for the chosen pollutant (or the incident total). `base` is the whole selection, `total` the incidents that have an amount, `held` those whose amount is under review.
-
-**List facilities**
-
-```
-api.php?v=V&view=facilities
-  &...the same filters
-  &sort=count|pounds &order= &offset= &limit=
-```
-
-The same selection grouped by facility (`limit` up to 10000) as `{facilities: [{rn, name, counties, incidents, pounds, unknown}], total, held}`.
-
-**Download CSV**
-
-```
-api.php?v=V&format=csv
-  &...the same filters
-  &view=facilities   (optional)
-```
-
-Every row of the selection as a CSV download, unpaged.
-
-`start` and `end` default to the data's window, `county` is a county name as the dropdown shows it ("Van Zandt"), in any letter case; any other spelling is a 400, `facility` is an RN, `left_out=1` shows the filings left out of the main list, and `pollutant` is a label from the pollutant list. Everything runs through one function, `selection_sql()`, so the list, the facilities and the CSV always agree.
+| Parameter | Values |
+| --- | --- |
+| `start`, `end` | `YYYY-MM-DD`; all the data if left out |
+| `county`, `facility` | a county name, or an RN |
+| `q` | search words |
+| `pollutant` | a name from the pollutant list |
+| `sort`, `order` | `pounds` (default) or `date`, or `count` for facilities; `desc` (default) or `asc` |
+| `limit`, `offset` | paging |
+| `left_out=1` | the filings left out of the main list |
 
 `build_dashboard.py`, `dashboard.html` and `api.php` hash to the values in `source-manifest.json`. The builder derives each incident's all-pollutant pounds and chemical list from the contaminant entries, so no separate export file is needed. Each filed amount is rounded to two decimals (half up) once, and totals are exact sums of the rounded amounts; an amount above zero that rounds to 0.00 shows as `<0.01`. As-filed pound quantities and pound emission limits in the saved entries and chemical list are also stored with two decimals, after the checks that compare the exact filed values; other units stay as filed. `source-manifest.json` records under `rounding` how many amounts and totals rounding changed.
 
