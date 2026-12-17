@@ -10,7 +10,7 @@ Each build records the source revision, input hashes, coverage (date range and c
 
 ## Rebuild and run
 
-The build needs Python 3 and PyYAML. Serving needs PHP 8 with the `sqlite3` extension.
+The build needs Python 3 and PyYAML (`python3 -m pip install -r requirements.txt`). Serving needs PHP 8 with the `sqlite3` extension.
 
 ```bash
 python3 test_dashboard.py                    # unit tests
