@@ -35,11 +35,35 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 `api.php` is read-only and answers GET only. Every request needs `v`; a wrong `v` is a 409 `{"error":"data updated","reload":true}` (the page reloads once), a missing `v` is a 400, and so is any other bad value. A parameter that is not one of `v`, `start`, `end`, `county`, `facility`, `q`, `pollutant`, `left_out`, `sort`, `order`, `offset`, `limit`, `view` and `format` (the retired `?id=`, `?meta=1` and `?pollutants=1` included) is a 400, as is a missing `v`; both are answered before the database is opened, with `Cache-Control: no-store`. Dates must be real days from 1900 to 2999. A database that is missing or cannot be read is a 503. Successful responses carry `Cache-Control: public, max-age=31536000` and a `Server-Timing: db;dur=` header.
 
-| Request | Returns |
-| --- | --- |
-| `api.php?v=V&start=&end=&county=&facility=&q=&pollutant=&left_out=&sort=date\|pounds&order=asc\|desc&offset=&limit=` | One page of incidents (limit 1 to 200, default 30) as `{incidents, total, base, held, facility, suggestions}`. Each incident is its full record plus `weight`, the amount for the chosen pollutant (or the incident total). `base` is the whole selection, `total` the incidents that have an amount, `held` those whose amount is under review. |
-| `api.php?v=V&view=facilities&...&sort=count\|pounds&order=&offset=&limit=` | The same selection grouped by facility (limit up to 10000) as `{facilities: [{rn, name, counties, incidents, pounds, unknown}], total, held}`. |
-| `api.php?v=V&format=csv&...[&view=facilities]` | Every row of the selection as a CSV download, unpaged. |
+**List incidents**
+
+```
+api.php?v=V
+  &start= &end= &county= &facility= &q= &pollutant= &left_out=
+  &sort=date|pounds &order=asc|desc &offset= &limit=
+```
+
+One page of incidents (`limit` 1 to 200, default 30) as `{incidents, total, base, held, facility, suggestions}`. Each incident is its full record plus `weight`, the amount for the chosen pollutant (or the incident total). `base` is the whole selection, `total` the incidents that have an amount, `held` those whose amount is under review.
+
+**List facilities**
+
+```
+api.php?v=V&view=facilities
+  &...the same filters
+  &sort=count|pounds &order= &offset= &limit=
+```
+
+The same selection grouped by facility (`limit` up to 10000) as `{facilities: [{rn, name, counties, incidents, pounds, unknown}], total, held}`.
+
+**Download CSV**
+
+```
+api.php?v=V&format=csv
+  &...the same filters
+  &view=facilities   (optional)
+```
+
+Every row of the selection as a CSV download, unpaged.
 
 `start` and `end` default to the data's window, `county` is a county name as the dropdown shows it ("Van Zandt"), in any letter case; any other spelling is a 400, `facility` is an RN, `left_out=1` shows the filings left out of the main list, and `pollutant` is a label from the pollutant list. Everything runs through one function, `selection_sql()`, so the list, the facilities and the CSV always agree.
 
