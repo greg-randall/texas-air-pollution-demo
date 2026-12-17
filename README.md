@@ -26,7 +26,7 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 ### How the page stays fast
 
-- The first view is built into `index.html`, so it loads without asking the server for data.
+- The first view's data is built into `index.html`, so it loads without asking the server for data.
 - `api.php` does the filtering, sorting and paging, so the browser only receives the rows it shows.
 - Each build gets a version, `v`, so browsers can cache responses for a year and still pick up new data.
 - Search covers facility, operator, owner, RN and incident ID, plus the words in the operator's explanation.
