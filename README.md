@@ -35,7 +35,7 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 `api.php` is read-only and answers GET only.
 
-**`v` is the version of the build, and every request needs it.** It is 8 characters, such as `c79ed931`, made from the data and from `api.php`, so it changes when either one does. The page has the current value built into it. Because a given URL then always returns the same answer, browsers can cache responses for a year.
+**`v` is the version of the build, and every request needs it.** It is 8 characters, such as `c79ed931`, made from the data and from `api.php`, so it changes when either one does. The page has the current value built into it. It is there to keep caching correct: browsers cache responses for a year, and because `v` is in every request URL, a new build or a changed `api.php` gives new URLs, so the browser fetches fresh data instead of using its saved copy.
 
 | Status | When |
 | --- | --- |
