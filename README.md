@@ -33,7 +33,18 @@ php -S localhost:8000 -t build               # then open http://localhost:8000/
 
 ### Endpoints
 
-`api.php` is read-only and answers GET only. Every request needs `v`; a wrong `v` is a 409 `{"error":"data updated","reload":true}` (the page reloads once), a missing `v` is a 400, and so is any other bad value. A parameter that is not one of `v`, `start`, `end`, `county`, `facility`, `q`, `pollutant`, `left_out`, `sort`, `order`, `offset`, `limit`, `view` and `format` (the retired `?id=`, `?meta=1` and `?pollutants=1` included) is a 400, as is a missing `v`; both are answered before the database is opened, with `Cache-Control: no-store`. Dates must be real days from 1900 to 2999. A database that is missing or cannot be read is a 503. Successful responses carry `Cache-Control: public, max-age=31536000` and a `Server-Timing: db;dur=` header.
+`api.php` is read-only and answers GET only.
+
+**`v` is the version of the build, and every request needs it.** It is 8 characters, such as `c79ed931`, made from the data and from `api.php`, so it changes when either one does. The page has the current value built into it. Because a given URL then always returns the same answer, browsers can cache responses for a year.
+
+| Status | When |
+| --- | --- |
+| 200 | Sent with `Cache-Control: public, max-age=31536000` and a `Server-Timing: db;dur=` header |
+| 400 | `v` is missing, a value is bad, or a parameter is not one listed below |
+| 409 | `v` is out of date: `{"error":"data updated","reload":true}`, and the page reloads once |
+| 503 | The database is missing or cannot be read |
+
+A missing `v` or an unknown parameter is refused before the database is opened, with `Cache-Control: no-store`. This includes the retired `?id=`, `?meta=1` and `?pollutants=1`. Dates must be real days from 1900 to 2999.
 
 **List incidents**
 
